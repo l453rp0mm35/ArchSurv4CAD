@@ -99,6 +99,12 @@ Example line (tab-delimited, no header):
 
 ---
 
+## Converting raw total station data (AS4RAW)
+
+Many instruments cannot export a plain `point_ID,x,y,z,code` table: they write Leica GSI, Sokkia SDR, Nikon RAW, Carlson RW5 or their own text layout, drop the leading zeros of point IDs or keep codes on separate lines. **[AS4RAW](https://github.com/l453rp0mm35/AS4RAW)** reads these files and writes the point list AS4IMPORT needs.
+
+In CAD, load `AS4RAW.lsp` next to `AS4CAD.lsp` and type `AS4RAW`: pick the raw file, and AS4RAW imports the points straight through AS4IMPORT – or saves the CSV wherever you choose. The AS4RAW desktop program writes the same CSV for several files at once.
+
 ## Installation
 
 AS4CAD is a single file, `AS4CAD.lsp`. No installer, no dependencies beyond a LISP-capable CAD application.

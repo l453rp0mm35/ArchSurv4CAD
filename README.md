@@ -14,7 +14,7 @@ It reads the same delimited-text exports and the same ArchSurv point-ID scheme a
 
 ### See it work
 
-[![AS4CAD on YouTube – click to play](https://img.youtube.com/vi/YgyCNkdud3U/hqdefault.jpg)](https://www.youtube.com/watch?v=YgyCNkdud3U)
+[![AS4CAD on YouTube – click to play](https://img.youtube.com/vi/YgyCNkdud3U/maxresdefault.jpg)](https://www.youtube.com/watch?v=YgyCNkdud3U)
 
 ---
 

@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="media/archsurv_logo.png" alt="ArchSurv logo" width="180">
+</p>
+
 # AS4CAD
 
 **AS4CAD** is an open source AutoLISP port of the [ArchSurv4QGIS (AS4QGIS)](https://github.com/l453rp0mm35/ArchSurv4QGIS) **Synthesis** workflow, bringing automated archaeological feature drawing directly into AutoCAD and BricsCAD.
@@ -7,6 +11,10 @@ It reads the same delimited-text exports and the same ArchSurv point-ID scheme a
 > AS4CAD covers the **Synthesis** side of the AS4QGIS suite (point data → classified drawing). `AS4TAGFROMLAYER` additionally covers the same ground as AS4QGIS's **Psyche** - adding the same attribute structure to pre-existing line/polygon geometry - though it derives the ID/code from the object's layer name rather than a point measurement.
 >
 > `AS4TABLE` goes one step beyond: it links the excavation database's table (a CSV) to the drawing's layers, so layers can be filtered, colored and renamed by what the table says about them.
+
+### See it work
+
+[![AS4CAD on YouTube – click to play](https://img.youtube.com/vi/YgyCNkdud3U/hqdefault.jpg)](https://www.youtube.com/watch?v=YgyCNkdud3U)
 
 ---
 
@@ -138,6 +146,14 @@ Example line (tab-delimited, no header):
 0037A03005	-54355.252	363976.921	203.577	VF
 ```
 
+Two files AS4IMPORT reads as they are – a comma-separated export without header, and a tab-separated `.ASC` with a header line (`Messungen`, skipped automatically):
+
+<p align="center">
+  <img src="media/input_example_csv.png" alt="Comma-separated input file" width="45%">
+  &nbsp;
+  <img src="media/input_example_asc.png" alt="Tab-separated input file with header line" width="45%">
+</p>
+
 ---
 
 ## Converting raw total station data (AS4RAW)
@@ -158,6 +174,12 @@ AS4CAD is a single file, `AS4CAD.lsp`. No installer, no dependencies beyond a LI
 2. Click the folder icon next to **Startup Suite**, then the **+** button, and select `AS4CAD.lsp`.
 3. Close the dialogs. AS4CAD now loads automatically every time AutoCAD starts, in every drawing.
 
+| 1. `APPLOAD` | 2. **Load** – or **Startup Suite → Contents…** | 3. **+** adds `AS4CAD.lsp` to the Startup Suite |
+|---|---|---|
+| ![Typing APPLOAD](media/install_appload_1.jpg) | ![The APPLOAD dialog](media/install_appload_2.jpg) | ![Adding AS4CAD.lsp to the Startup Suite](media/install_appload_3.jpg) |
+
+*(AutoCAD for Mac, German interface – the dialog looks alike on Windows.)*
+
 If you only want it for the current session, use `APPLOAD` → **Load** instead of adding it to the Startup Suite.
 
 If AutoCAD's security settings block the file with an "untrusted location" warning, add the folder containing `AS4CAD.lsp` to **Options → System → Security Options → Trusted Locations** (only add folders you control).
@@ -168,6 +190,9 @@ If AutoCAD's security settings block the file with an "untrusted location" warni
 2. Click **Add application file**, select `AS4CAD.lsp`.
 3. Tick the **Autoload** checkbox in its row.
 4. Close the dialog. The choice is stored in `appload.dfs` and applied on every future startup.
+
+![AS4CAD in BricsCAD after an import](media/bricscad_import.png)
+*The same import in BricsCAD.*
 
 Alternatively, place `(load "path/to/AS4CAD.lsp")` in an `on_start.lsp` (once per session) or `on_doc_load.lsp` (once per drawing) file, located in a folder that is on BricsCAD's support file search path (`SRCHPATH`).
 
@@ -185,10 +210,20 @@ AS4CAD uses only standard AutoLISP and core Visual LISP functions - no ActiveX/C
 2. Save your drawing at least once, so project-level settings have somewhere to live (see [Settings & persistence](#settings--persistence)).
 3. Optionally run `AS4SETTINGS` to configure the drawing to your liking - or just skip this and use the factory defaults.
 4. Run `AS4IMPORT`, select your delimited text file (`.csv`/`.txt`/`.asc`, any of tab/semicolon/comma as separator, auto-detected).
-5. Review the command-line summary (features imported per shape type, skipped/invalid lines, split shpcontainers, feature layer count).
+5. Review the command-line summary (features imported per shape type, skipped/invalid lines, renamed lines, unusual ID lengths, feature layer count).
 6. Use `AS4ZOOM`/`AS4SELECTXDATA` any time afterward to jump straight to a feature by its ID or code, or `AS4SELECTLAYER` by layer name.
 7. Optionally, run `AS4XPORT` at any point to export the data back out for QGIS or any other GIS tool.
 8. Optionally, run `AS4TABLE` to link your excavation database's table (CSV) to the layers - see [`AS4TABLE`](#as4table).
+
+| Type `AS4…` – all commands at hand | `AS4IMPORT` – pick the file |
+|---|---|
+| ![AS4 commands in the command line](media/quickstart_1_command.jpg) | ![Choosing the input file](media/quickstart_2_file.jpg) |
+| **The result** – every feature on its own layer | **In 3D** – lines and polygons carry their measured heights |
+| ![Imported excavation plan](media/quickstart_3_plan.jpg) | ![The same plan in a 3D view](media/quickstart_4_3d.jpg) |
+
+**Close up** – feature numbers, vertices and polygons:
+
+![Detail with feature labels and vertices](media/quickstart_5_detail.jpg)
 
 ---
 
@@ -221,11 +256,14 @@ Reads an ArchSurv delimited text file and builds the classified drawing.
   - Anything else (wrong length, unrecognized shape type code, too few columns) is skipped. The summary at the end lists the skipped IDs on one line – each ID once, with a count if it occurs more often (e.g. `PP36 4x, 0010A0201`).
 - **Posthole geometry (`61`/`06`):** generates a 32-vertex circular polygon centered on the measured point; diameter from the container letter (`A` = 1 cm ... `Z` = 26 cm). The measured centre also gets a height symbol, as in AS4QGIS.
 - **Elevations per feature:** `maxH`/`minH` of every line, polygon and posthole are those of the **whole feature** (all measurements with the same feature number), exactly as in AS4QGIS Synthesis – not of the single line.
-- **The same line measured twice:** if the same feature+container+shape-type combination is measured again (the sequence number starts over, e.g. a second upper edge of the same wall), AS4CAD draws a separate line or polygon instead of one geometry that jumps between the two point sets. The first line keeps its name; every further one gets the **next free container letter** (`0001A02` → `0001C02` if `0001B02` exists), so every line and polygon has its own `geom_ID`. Names already in the drawing (from an earlier import) count as taken. The summary lists how many were renamed, with a few examples. There are 26 letters per feature and shape type; if none is free, the summary says so.
+- **The same line measured twice:** if the same feature+container+shape-type combination is measured again (the sequence number starts over, e.g. a second upper edge of the same wall), AS4CAD draws a separate line or polygon instead of one geometry that jumps between the two point sets. The first line keeps its name; every further one gets the **next free container letter** (`0001A02` → `0001C02` if `0001B02` exists), so every line and polygon has its own `geom_ID`. Names already in the drawing (from an earlier import) count as taken. The summary lists how many were renamed, with a few examples. There are 26 letters per feature and shape type. If all are taken, the line is still drawn and keeps its original name – so that name then occurs twice – and the summary lists these names.
 - **Small geometries:** a polygon with only 2 points is drawn as an open line; a line or polygon with a single point is not drawn (its vertex marker stays) and is counted in the summary.
 - **Discarded measurements:** lines listed in `NAME_void.csv` next to the input file are left out (see [Input file format](#input-file-format)).
 - **Length check:** IDs whose length differs from the file's usual one are reported (see [Longer IDs](#longer-ids-more-features-more-points-more-finds-new-in-138)).
 - Ends with `ZOOM Extents` and a full command-line summary.
+
+![AS4IMPORT summary on the command line, and feature layers named with a layer name template](media/import_summary.png)
+*The summary after an import: void file applied, skipped IDs on one line, unusual ID lengths, renamed lines. On the right, feature layers named with a [layer name template](#layerstructure).*
 
 ### `AS4SETTINGS`
 
@@ -234,6 +272,8 @@ The entry point for configuring AS4CAD - a menu with six steps. Type the first l
 ```
 AS4CAD settings [Layerstructure/Vector/Symbol/Text/Export/Default/eXit] <eXit>:
 ```
+
+![The AS4SETTINGS menu](media/settings_menu.png)
 
 #### Layerstructure
 
@@ -307,6 +347,9 @@ Resets every Layerstructure/Symbol/Text/Vector/Export setting to its factory def
 
 Prints the AS4CAD version and every current setting to the command line.
 
+![AS4STATUS and AS4INFO on the command line](media/status_info.png)
+*`AS4STATUS` (top) and `AS4INFO` with the description of `AS4IMPORT` (bottom).*
+
 ### `AS4XPORT`
 
 The entry point for exporting - a menu with two steps:
@@ -336,6 +379,9 @@ Exports point symbols **and** lines/polygons together in a single GeoJSON file -
 - **Mirror polygons to polylines:** asked before the EPSG prompt, defaulting to `No`. When set to `Yes`, every polygon feature (shape types `03`/`53`/`61`/`06`/`73`/`93`) is written twice: once as its normal `Polygon` geometry, and once more as an additional, still-closed `LineString` feature with the same attributes. Shape type `33` is not affected - it is already exported as a `LineString` in this system, not a `Polygon`.
 - **EPSG:** asks each run, defaulting to whatever `AS4SETTINGS`' Export step has stored; embedded as a `crs` member (`urn:ogc:def:crs:EPSG::<code>`).
 - **QGIS loads a mixed-geometry GeoJSON as separate Point/LineString/Polygon layers automatically** - if you have AS4QGIS's own `.qml` style files, they can be applied directly to the matching layer (their rule filters key on `shptype`, which matches this export's field names exactly).
+![A GeoJSON export opened in QGIS, with the attributes of one polygon](media/geojson_in_qgis.png)
+*A GeoJSON export in QGIS: polygons styled by code, and the attributes of one polygon – including `maxH`/`minH` of the whole feature and its `geom_ID`.*
+
 - **qgis2threejs tip:** 3D rendering of non-planar polygons (varying Z per vertex, e.g. a real wall outline) can fail to show elevation correctly when the source is GeoJSON, even though the same geometry renders fine from a Shapefile. This appears to be a GeoJSON-driver/triangulation interaction, not a data problem - if you hit it, use QGIS's "Export → Save Features As" to convert the polygon layer to a Shapefile first.
 
 ### `AS4TAGFROMLAYER`
@@ -353,6 +399,9 @@ Bulk-tags untagged `POLYLINE` entities (lines drawn manually, or traced over a p
 ### `AS4ZOOM` / `AS4SELECTXDATA` / `AS4SELECTLAYER`
 
 Locate objects two different ways: by feature ID/code, or by layer name.
+
+![AS4SELECTLAYER: all objects on layers matching *175* selected and zoomed to](media/as4selectlayer.png)
+*`AS4SELECTLAYER` with `*175*`: 29 objects on the layers of feature 175, selected and zoomed to.*
 
 **By ID/code** (`AS4ZOOM`, `AS4SELECTXDATA`) - matched directly against every object's own block attribute/Xdata, instead of hunting through layers, so it works regardless of the current `AS4SETTINGS` Layerstructure configuration and finds point symbols *and* lines/polygons alike.
 
@@ -379,6 +428,9 @@ Links an external table - typically a CSV exported from the excavation database 
 The table is **not imported into the drawing**. AS4TABLE only remembers where the file is and reads it again every time a step runs, so overwriting the CSV with a newer export updates everything at once. AS4TABLE never writes into your CSV.
 
 Save the drawing at least once before using it - the links are stored next to the drawing file.
+
+![AS4TABLE coloring layers from an RGB column of the excavation database](media/as4table_rgb.png)
+*`AS4TABLE` → RGB-via-column: the layers take their colors from a color column of the excavation database's table.*
 
 #### How layers and table rows find each other
 
@@ -467,6 +519,8 @@ The entry point for the reference survey grid - a menu with two steps:
 AS4CAD survey grid [Grid/Label/eXit] <eXit>:
 ```
 
+![A 10 m survey grid placed with AS4NET](media/as4net_grid.png)
+
 - **Grid**: pick two corners of the area to cover, then a spacing in metres (e.g. `10` for a 10×10 m grid) and a Z elevation. Places a small cross at every grid intersection that falls on a round coordinate (a multiple of the spacing) within that window, on a dedicated `as4_survey-grid` layer.
 - **Label**: select any points (grid crosses, or anything else with a usable insertion point - symbols, circles, plain AutoCAD points) and writes their coordinates next to them as two separate texts on `as4_txt_survey-grid` - `X=...` horizontal, `Y=...` rotated 90° - matching the conventional layout of printed survey grid coordinate labels.
 
@@ -489,6 +543,14 @@ Every AS4CAD-managed layer starts with the prefix `as4_`, so they sort together 
 - **`as4_trench_<code>`** - trench boundary lines/polygons, grouped by the code field
 - **`as4_survey-grid`** / **`as4_txt_survey-grid`** - reference grid crosses (`AS4NET`'s Grid step) and their coordinate labels (its Label step)
 - **`as4_txt_*`** - one label layer per symbol type (`as4_txt_heights`, `as4_txt_samples`, `as4_txt_finds`, `as4_txt_3d-markers`, `as4_txt_section-nails`, `as4_txt_fixed-points`, `as4_txt_station`) plus `as4_txt_ID`, a single "ID" label placed once per feature layer
+
+The point symbols, as AS4IMPORT draws them (colors and sizes can be changed in `AS4SETTINGS`):
+
+| Height point `01` | Find `71` | Sample `51` | Section nail `00` |
+|:---:|:---:|:---:|:---:|
+| ![Height point](media/symbol_height.png) | ![Find](media/symbol_find.png) | ![Sample](media/symbol_sample.png) | ![Section nail](media/symbol_section_nail.png) |
+| **3D marker `81`** | **Fixed point `91`** | **Station** | **Posthole centre `61`/`06`** |
+| ![3D marker](media/symbol_3d_marker.png) | ![Fixed point](media/symbol_fixed_point.png) | ![Station](media/symbol_station.png) | ![Height symbol in the centre of a posthole](media/symbol_posthole.png) |
 
 Point symbols carry a visible **`LABEL`** attribute (running number, or a short prefixed label for fixed/sample/find/3D-marker/section-nail points) plus a set of invisible attributes (`ID`, `IDSTRING`, `CODE`, `SHPTYPE`, `SHPTYPE_N`, `POINT_PROP`, `CONTIN_NR`, `ID_CODE`, `CODE_ID`, `ORIGINFILE`, and `F_MA_S_ME` for samples/finds) - all visible and editable in the standard Properties palette under **Attributes**.
 

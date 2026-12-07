@@ -2,7 +2,7 @@
 
 **AS4CAD** is an open source AutoLISP port of the [ArchSurv4QGIS (AS4QGIS)](https://github.com/l453rp0mm35/ArchSurv4QGIS) **Synthesis** workflow, bringing automated archaeological feature drawing directly into AutoCAD and BricsCAD.
 
-It reads the same delimited-text exports and the same 10-character ArchSurv point-ID scheme as AS4QGIS Synthesis, and builds a fully classified drawing: points as styled, attributed block symbols; lines and polygons as true 3D geometry; posthole buffers as generated circles; everything carrying the same attribute set AS4QGIS would produce, stored both as Xdata and as visible/editable block attributes.
+It reads the same delimited-text exports and the same ArchSurv point-ID scheme as AS4QGIS Synthesis, and builds a fully classified drawing: points as styled, attributed block symbols; lines and polygons as true 3D geometry; posthole buffers as generated circles; everything carrying the same attribute set AS4QGIS would produce, stored both as Xdata and as visible/editable block attributes.
 
 > AS4CAD covers the **Synthesis** side of the AS4QGIS suite (point data → classified drawing). `AS4TAGFROMLAYER` additionally covers the same ground as AS4QGIS's **Psyche** - adding the same attribute structure to pre-existing line/polygon geometry - though it derives the ID/code from the object's layer name rather than a point measurement.
 >
@@ -12,7 +12,7 @@ It reads the same delimited-text exports and the same 10-character ArchSurv poin
 
 ## What is ArchSurv?
 
-ArchSurv works on the basis of point data exported as delimited text from a surveying device. It processes 10-character pointID-strings, e.g. `0001A03001`:
+ArchSurv works on the basis of point data exported as delimited text from a surveying device. It processes pointID-strings such as `0001A03001`:
 
 - feature `0001`
 - line container / point property `A`
@@ -39,10 +39,48 @@ A point_ID follows the scheme `XXXXYZZ001`, entered into the point ID field of t
 
 | Segment | Length | Meaning |
 |---|---|---|
-| `XXXX` | 4 digits | feature number (up to 9999 features) |
-| `Y` | 1 letter | line container (separates multiple lines/polygons of the same feature) or point property |
+| `XXXX` | 4 to 6 digits | feature number (up to 999,999 features) |
+| `Y` | 1 letter | line container (separates multiple lines/polygons of the same feature) or point property; upper or lower case |
 | `ZZ` | 2 digits | shape type |
-| `001` | 3 digits | sequence number, starting at 1 for every new line |
+| `001` | 3 to 6 digits | sequence number, starting at 1 for every new line; for finds and samples the find/sample number |
+
+The classic ID has 10 characters (4 + 1 + 2 + 3) and stays the normal case. Longer IDs are new in AS4CAD 1.3.8 – see the next section.
+
+### Longer IDs: more features, more points, more finds (new in 1.3.8)
+
+Until 1.3.7 the ID had exactly 10 characters, which meant at most 9,999 features per project and at most 999 points per line – and at most 999 finds or samples per feature and letter. AS4CAD 1.3.8 reads longer IDs too. It no longer counts characters from the left; instead it uses the **letter as an anchor**:
+
+- everything **before** the letter is the feature number – 4, 5 or 6 digits,
+- the letter is followed by the 2-digit shape type,
+- everything **after** the shape type is the sequence number – 3, 4, 5 or 6 digits.
+
+| point_ID | Feature | Letter | Shape type | Sequence | Meaning |
+|---|---|---|---|---|---|
+| `0037A03005` | 37 | A | 03 | 5 | classic 10-character ID, unchanged |
+| `10462A02001` | 10462 | A | 02 | 1 | 1st point of a polyline of feature 10,462 |
+| `104620A03015` | 104620 | A | 03 | 15 | polygon of a 6-digit feature |
+| `0009E71078453` | 9 | E | 71 | 78453 | find no. 78,453 from feature 9, silex |
+| `0037A021204` | 37 | A | 02 | 1204 | 1,204th point of a very long line |
+| `123456E71123456` | 123456 | E | 71 | 123456 | the longest possible ID (15 characters) |
+
+**What this makes possible, in theory:**
+
+- **999,999 features** (stratigraphic units) per project instead of 9,999 – useful for long-running sites and for numbering systems that put the year or the site number in front of the unit number.
+- **999,999 points per line or polygon** instead of 999.
+- **999,999 finds or samples per feature and letter** instead of 999 – e.g. continuous find numbering across a whole excavation under one feature (`0000E71…`).
+
+**Good to know:**
+
+- All existing 10-character IDs keep exactly the same meaning. Old and long IDs can be mixed in one file.
+- Leading zeros of the feature number do not matter: `0041A01001` and `000041A01001` both belong to feature `0041`.
+- Fewer than 4 digits before the letter, fewer than 3 after the shape type, or more than 6 on either side is not an ArchSurv ID and is skipped (for example `0010A0201`).
+- Mixed lengths are allowed but may be typing errors. AS4IMPORT therefore looks at all IDs of a file first and reports every length that differs from the most common one, with the number of points and up to three examples – the points are imported anyway:
+  ```
+  --- point_ID length: most IDs in this file have 4+3 digits (feature + sequence number). Also found (imported - check for typing errors): ---
+  5+3 digits: 8 point(s), e.g. 10462A02001, 10462A02002, 10462A02003 ...
+  4+6 digits: 1 point(s), e.g. 0009E71078453
+  ```
+- **Instrument limits:** a Leica GSI16 file holds 16 characters per value, so even the longest ID (15 characters) fits. GSI8 does not even hold the classic 10 characters – always export GSI16. Whether an instrument counts on from `0001A03999` to `0001A031000` by itself depends on the instrument; check yours before relying on it.
 
 ### Point properties
 
@@ -67,10 +105,12 @@ AS4CAD resolves this table automatically and stores the result in the `f_ma/s_me
 | `0404A81008` | 8th 3D marker of feature 404 |
 | `0000A91027` | Fixed point 27 (pseudo-feature `0000`/`9999` recommended for fixed points, trench boundaries, unstratified finds) |
 | `0738A33002` | 2nd point of a closed polyline (rendered as a line, not filed as a polygon) |
+| `10462A02001` | 1st point of a polyline of feature 10462 (long ID, see above) |
+| `0009E71078453` | find no. 78453 from feature 9, silex (long ID, see above) |
 
 ### Best practices for field data collection
 
-- Different lines can never share the same ArchSurv string.
+- Give every line its own container letter. If the same ArchSurv string is measured again anyway – for example a second upper edge of the same wall, measured as `0001A02001`, `0001A02002` … again – AS4CAD does not join the two: it draws a separate line and gives it the next free container letter (`0001A02` → `0001C02` if `B` is already used).
 - Closed lines (`03`) should describe the *largest* extent of a feature; upper, receding edges should be measured as open polylines (`02`) instead.
 - Find/sample lines (`72`/`73`/`52`/`53`) should be supplemented with a point measurement (`71`/`51`) within the same line.
 - Plughole measurements (`61`) use a single central point; group them by diameter letter for survey efficiency.
@@ -82,14 +122,15 @@ AS4CAD resolves this table automatically and stores the result in the `f_ma/s_me
 
 What `AS4IMPORT` actually expects, in a nutshell:
 
-- **5 columns, in this exact order:** `point_ID, x, y, z, code`. A 4-column line (no `code`) is also accepted - `code` is then just `"-"`.
+- **5 columns, in this exact order:** `point_ID, x, y, z, code`. A 4-column line (no `code`) is also accepted - `code` is then `---`.
 - **No header row needed.** A header row isn't rejected either - it just doesn't match any valid `point_ID` pattern, so it is skipped like any other invalid line (counted in the skip summary, not an error).
 - **Delimiter:** auto-detected - tab, semicolon, pipe (`|`) or comma, whichever splits the line into more than one field first. No need to configure this on export; export in whatever your total station/GNSS receiver already produces.
-- **`point_ID`:** either a 10-character ArchSurv code (see [ArchSurv-code guide](#archsurv-code-guide) above) or a free-form numeric station ID (digits plus `.`/`-`/`_`, e.g. `1.2` or `ST-04`).
+- **`point_ID`:** either an ArchSurv code (10 characters or longer, see [ArchSurv-code guide](#archsurv-code-guide) above) or a free-form numeric station ID (digits plus `.`/`-`/`_`, e.g. `1.2` or `ST-04`).
 - **`x`/`y`/`z`:** plain numbers, decimal point or comma both work - a comma is explicitly converted before parsing rather than left to the OS/CAD locale, which would otherwise risk silently truncating the value at the comma.
-- **`code`:** free text, no length limit.
+- **`code`:** free text, no length limit. Spaces are removed and an empty code becomes `---`, exactly as in AS4QGIS Synthesis (`V F` → `VF`).
 - Fields **may be individually wrapped in double-quotes** (e.g. `"0001A03001"`); AS4CAD strips one matching pair per field before parsing.
 - File extension doesn't matter functionally - `.csv`, `.txt`, `.asc` or anything else all parse identically as long as the columns above are right.
+- **Discarded measurements (optional):** a file named like the input file plus `_void` – `day12_void.csv` next to `day12.csv` – lists lines that should be left out, for example a mis-measurement. Each line in it is an exact copy of a line of the input file and cancels one occurrence of it. The input file itself stays untouched. The file is written by hand (or by any other tool).
 
 Example line (tab-delimited, no header):
 
@@ -103,7 +144,9 @@ Example line (tab-delimited, no header):
 
 Many instruments cannot export a plain `point_ID,x,y,z,code` table: they write Leica GSI, Sokkia SDR, Nikon RAW, Carlson RW5 or their own text layout, drop the leading zeros of point IDs or keep codes on separate lines. **[AS4RAW](https://github.com/l453rp0mm35/AS4RAW)** reads these files and writes the point list AS4IMPORT needs.
 
-In CAD, load `AS4RAW.lsp` next to `AS4CAD.lsp` and type `AS4RAW`: pick the raw file, and AS4RAW imports the points straight through AS4IMPORT – or saves the CSV wherever you choose. The AS4RAW desktop program writes the same CSV for several files at once.
+In CAD, load `AS4RAW.lsp` next to `AS4CAD.lsp` and type `AS4RAW`: pick the raw file, and AS4RAW imports the points straight through AS4IMPORT – or saves the CSV wherever you choose, or both. The AS4RAW desktop program and QGIS tool write the same CSV, also for several files at once.
+
+For long IDs (see above) use **AS4RAW 1.1.0 or later** – older versions only recognise 10-character IDs. Together with AS4CAD 1.3.8, AS4RAW's import names the raw file as `originfile`, and a `_void.csv` next to the raw file is applied.
 
 ## Installation
 
@@ -171,13 +214,17 @@ Reads an ArchSurv delimited text file and builds the classified drawing.
 
 - **Delimiter auto-detection:** tries tab, then semicolon, then pipe (`|`), then comma; repeated delimiter runs (used by some devices purely for column alignment) are collapsed so they don't shift columns; every field is trimmed, including a single matching pair of surrounding double-quotes if the source file quotes its fields (e.g. `"0001A03001"` is read as `0001A03001`).
 - **File picker:** `.csv`, `.txt` and `.asc` are the allowed file formats, selectable in the file picker.
-- **Columns:** `point_ID, x, y, z, code`. A 4-column line (no `code`) is accepted and treated as if `code` were `"-"`.
+- **Columns:** `point_ID, x, y, z, code`. A 4-column line (no `code`) is accepted and gets the code `---`.
 - **point_ID classification:**
-  - A valid 10-character ArchSurv code is parsed and classified per the shape type table above.
+  - A valid ArchSurv code (10 characters, or longer – see [Longer IDs](#longer-ids-more-features-more-points-more-finds-new-in-138)) is parsed and classified per the shape type table above. The container letter may be lower case.
   - If a point_ID is not a valid ArchSurv code, but consists only of digits plus at least one of `.` `-` `_`, it is treated as a **station point** (e.g. a total-station backsight/orientation coordinate) and gets its own symbol automatically.
-  - Anything else (wrong length, unrecognized shape type code, too few columns) is skipped and reported, both immediately on the command line and in a summary at the end.
-- **Posthole geometry (`61`/`06`):** generates a 32-vertex circular polygon centered on the measured point; diameter from the container letter (`A` = 1 cm ... `Z` = 26 cm).
-- **Duplicate shpcontainers:** if the same feature+container+shape-type combination occurs twice in the file (e.g. two people measuring into the same container on a long day, `0001A03...` appearing, ending, then starting over from sequence `001` again), AS4CAD detects the sequence-number reset and splits the points into separate, independent lines/polygons rather than merging them into one geometry that jumps between the two unrelated point sets. Both measurements are always kept in full.
+  - Anything else (wrong length, unrecognized shape type code, too few columns) is skipped. The summary at the end lists the skipped IDs on one line – each ID once, with a count if it occurs more often (e.g. `PP36 4x, 0010A0201`).
+- **Posthole geometry (`61`/`06`):** generates a 32-vertex circular polygon centered on the measured point; diameter from the container letter (`A` = 1 cm ... `Z` = 26 cm). The measured centre also gets a height symbol, as in AS4QGIS.
+- **Elevations per feature:** `maxH`/`minH` of every line, polygon and posthole are those of the **whole feature** (all measurements with the same feature number), exactly as in AS4QGIS Synthesis – not of the single line.
+- **The same line measured twice:** if the same feature+container+shape-type combination is measured again (the sequence number starts over, e.g. a second upper edge of the same wall), AS4CAD draws a separate line or polygon instead of one geometry that jumps between the two point sets. The first line keeps its name; every further one gets the **next free container letter** (`0001A02` → `0001C02` if `0001B02` exists), so every line and polygon has its own `geom_ID`. Names already in the drawing (from an earlier import) count as taken. The summary lists how many were renamed, with a few examples. There are 26 letters per feature and shape type; if none is free, the summary says so.
+- **Small geometries:** a polygon with only 2 points is drawn as an open line; a line or polygon with a single point is not drawn (its vertex marker stays) and is counted in the summary.
+- **Discarded measurements:** lines listed in `NAME_void.csv` next to the input file are left out (see [Input file format](#input-file-format)).
+- **Length check:** IDs whose length differs from the file's usual one are reported (see [Longer IDs](#longer-ids-more-features-more-points-more-finds-new-in-138)).
 - Ends with `ZOOM Extents` and a full command-line summary.
 
 ### `AS4SETTINGS`
@@ -192,7 +239,10 @@ AS4CAD settings [Layerstructure/Vector/Symbol/Text/Export/Default/eXit] <eXit>:
 
 Controls where geometry ends up, layer-wise. Asks:
 
-1. **Which field names the per-feature layer** - `IDnum` (plain ID, e.g. `4`), `IDstr` (padded, e.g. `0004`), `IDnumCode`/`IDstrCode` (ID+code), `CodeIDnum`/`CodeIDstr` (code+ID).
+1. **Which field names the per-feature layer** - `IDnum` (plain ID, e.g. `4`), `IDstr` (padded, e.g. `0004`), `IDnumCode`/`IDstrCode` (ID+code), `CodeIDnum`/`CodeIDstr` (code+ID), or **`Template`** (new in 1.3.8) for a name of your own:
+   - The template is a list of parts joined by a separator (`_`, `-`, `.`, space …): `ID` = feature number (`193`), `IDstr` = feature number with 4 digits (`0193`), `Code` = the code, `*text*` = fixed text.
+   - Example: `*202616*_ID_Code_*RZ*` gives layers like `202616_193_VF_RZ` – the same naming the excavation database or AS4TABLE uses.
+   - The template is saved with the other settings. `AS4TAGFROMLAYER` reads such layer names back.
 2. For each of six point categories (heights, samples, finds, 3D markers, section nails, fixed points), one of a set of placement modes:
 
 | Mode | Effect | Example (heights, feature `193`, `IDnum` selected) |
@@ -280,7 +330,8 @@ Writes point symbols back out as a CSV file.
 Exports point symbols **and** lines/polygons together in a single GeoJSON file - geometry and the full AS4QGIS attribute set in one, ready to open directly in QGIS.
 
 - **Auto-tags untagged lines first** (the same logic as `AS4TAGFROMLAYER`, run automatically) so lines/polygons drawn or traced without going through `AS4IMPORT` are included rather than silently dropped.
-- **Points** carry an 18-field `pointdata` schema - the same 22 columns as the Csv Schema export, minus `x`/`y`/`z` (already in the feature's `geometry`) and `of_epsg` (stated once for the whole file, see EPSG below). **Lines/polygons** carry the leaner 11-field schema AS4QGIS itself produces for those geometry types (no `shptype_n`, `geom_ID`, or point-only fields).
+- **Points** carry an 18-field `pointdata` schema - the same 22 columns as the Csv Schema export, minus `x`/`y`/`z` (already in the feature's `geometry`) and `of_epsg` (stated once for the whole file, see EPSG below). **Lines/polygons** carry the 11 fields AS4QGIS itself produces for those geometry types plus **`geom_ID`**, which is unique for every line and polygon (checked for the whole drawing right before the export, see [`AS4TAGFROMLAYER`](#as4tagfromlayer)).
+- `maxH`/`minH` are computed per feature over everything exported, line and polygon vertices included.
 - Polygons are closed rings (first point duplicated at the end, as GeoJSON requires).
 - **Mirror polygons to polylines:** asked before the EPSG prompt, defaulting to `No`. When set to `Yes`, every polygon feature (shape types `03`/`53`/`61`/`06`/`73`/`93`) is written twice: once as its normal `Polygon` geometry, and once more as an additional, still-closed `LineString` feature with the same attributes. Shape type `33` is not affected - it is already exported as a `LineString` in this system, not a `Polygon`.
 - **EPSG:** asks each run, defaulting to whatever `AS4SETTINGS`' Export step has stored; embedded as a `crs` member (`urn:ogc:def:crs:EPSG::<code>`).
@@ -289,10 +340,12 @@ Exports point symbols **and** lines/polygons together in a single GeoJSON file -
 
 ### `AS4TAGFROMLAYER`
 
-Bulk-tags untagged `POLYLINE` entities (lines drawn manually, or traced over a photogrammetry mesh/orthophoto) with AS4QGIS attributes, parsed from their **layer name** instead of a point_ID - e.g. a layer named `193_VF` or `VF_193` is parsed as ID `193`, code `VF`, matching whichever `AS4SETTINGS` Layerstructure field convention is in use.
+Bulk-tags untagged `POLYLINE` entities (lines drawn manually, or traced over a photogrammetry mesh/orthophoto) with AS4QGIS attributes, parsed from their **layer name** instead of a point_ID - e.g. a layer named `193_VF` or `VF_193` is parsed as ID `193`, code `VF`, matching whichever `AS4SETTINGS` Layerstructure field convention is in use. With a layer name template (e.g. `*202616*_ID_Code_*RZ*`) the layer `202616_193_VF_RZ` is read as ID `193`, code `VF`.
 
 - Closed polylines become shape type `03` (polygon); open ones become `02` (polyline).
-- Container letters auto-increment per ID within the batch to avoid `geom_ID` collisions.
+- Each tagged line gets container letter `A`, or the next free letter if that `geom_ID` is already used anywhere in the drawing.
+- maxH/minH are those of the whole feature over all lines tagged in the run; the code is cleaned like on import (no spaces, empty → `---`).
+- **Unique names for the whole drawing:** at the end, AS4TAGFROMLAYER checks every line and polygon in the drawing. If two share a `geom_ID` (copied lines, merged drawings) the older one keeps it and the newer one gets the next free letter; names from before 1.3.8 such as `0001A02_2` are converted. The command line lists how many were renamed. This check also runs automatically before every GeoJson export.
 - `originfile` is set to `"manual"`, marking these objects as not originating from an imported file.
 - Shows a dry-run summary (including any layer names it couldn't parse) before asking for confirmation.
 - Layers already prefixed `as4_` are excluded from candidates, since those are AS4CAD's own managed layers.
@@ -447,7 +500,7 @@ Lines and polygons use true 3D `POLYLINE` entities and carry the same attribute 
 
 ### Origin of the point-ID scheme
 
-The 10-character point-ID string predates AS4QGIS and AS4CAD. It has been in use since the 2010s across eastern Austria for spatial recording, via ArchServ, an aging CAD plugin written by R. Thoma. AS4QGIS and AS4CAD keep the same point-ID string so that field archaeologists do not have to learn a new coding scheme, and so that existing raw survey data stays usable with the current tools.
+The 10-character point-ID string predates AS4QGIS and AS4CAD. It has been in use since the 2010s across eastern Austria for spatial recording, via ArchServ, an aging CAD plugin written by R. Thoma. AS4QGIS and AS4CAD keep the same point-ID string so that field archaeologists do not have to learn a new coding scheme, and so that existing raw survey data stays usable with the current tools. The longer IDs of AS4CAD 1.3.8 extend it without changing the meaning of any existing ID.
 
 ### FOSS
 
@@ -457,7 +510,7 @@ Spatial recording is a routine, everyday task in archaeological fieldwork. It sh
 
 AS4CAD reimplements the ArchSurv4QGIS Synthesis logic from scratch in AutoLISP - not a conversion of the original PyQGIS code, but a new implementation of the same point-ID scheme, shape-type spectrum, and attribute set, kept compatible with ArchSurv4QGIS output by design.
 
-The code was written by Claude Sonnet 5 (Anthropic) through iterative, requirement-by-requirement dialogue with the author, an archaeologist and the domain expert behind every design decision in this tool - classification logic, symbol geometry, attribute handling, layer conventions. Disclosed here in the interest of methodological transparency, as archaeological tools generally should be.
+The code was written by Claude Sonnet 5 and, from version 1.3.8, Claude Opus 5.5 (Anthropic) through iterative, requirement-by-requirement dialogue with the author, an archaeologist and the domain expert behind every design decision in this tool - classification logic, symbol geometry, attribute handling, layer conventions. Disclosed here in the interest of methodological transparency, as archaeological tools generally should be.
 
 ### Related projects
 

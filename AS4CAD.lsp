@@ -1,10 +1,10 @@
 ;;; ============================================================================
 ;;; AS4CAD.lsp
 ;;; ArchSurv4QGIS - CAD port of the Synthesis workflow (AutoLISP / FLISP)
-;;; Version 1.3.7
+;;; Version 1.3.8
 ;;;
 ;;; Reads a delimited text file exported from a survey device, parses the
-;;; 10-character ArchSurv point_ID scheme (see AS4QGIS documentation), and
+;;; ArchSurv point_ID scheme (10 characters, longer forms too) (see AS4QGIS documentation), and
 ;;; builds classified geometry (points, symbols, polylines, polygons,
 ;;; posthole circles, vertices, labels) with attribute data attached both
 ;;; as Xdata (APPID "AS4QGIS", full attribute set) and as a visible block
@@ -17,7 +17,8 @@
 ;;;                       with six steps, jumped to by typing the letter
 ;;;                       shown:
 ;;;                       Layerstructure - which field names the per-
-;;;                       feature layer, then A/B/C/D prompts deciding,
+;;;                       feature layer (or a free Template such as
+;;;                       *202616*_ID_Code_*RZ* -> 202616_193_VF_RZ), then A/B/C/D prompts deciding,
 ;;;                       per point category, whether that category's
 ;;;                       symbols get a prefixed layer, a suffixed layer,
 ;;;                       share the feature's own layer, or go into one
@@ -116,18 +117,44 @@
 ;;; at that level is skipped.
 ;;;
 ;;; point_ID classification:
-;;;   - A standard ArchSurv point_ID is exactly 10 characters:
-;;;     XXXX (feature, 4 digits) + Y (container/property letter) +
-;;;     ZZ (shape type, 2 digits) + 001 (sequence number, 3 digits).
+;;;   - An ArchSurv point_ID is XXXX (feature, 4 digits) + Y (container/
+;;;     property letter) + ZZ (shape type, 2 digits) + 001 (sequence
+;;;     number, 3 digits) - 10 characters. Longer IDs are read too: the
+;;;     container letter is the anchor, the feature may have 4 to 6
+;;;     digits, the sequence number 3 to 6 (e.g. 12345A71078453).
+;;;     Leading zeros of the feature do not matter (000041 = 0041).
+;;;     AS4IMPORT reports IDs whose length differs from the file's usual
+;;;     pattern (likely typing errors), but imports them.
+;;;     The container letter may be typed in lower case; it is stored
+;;;     in upper case (0007c61001 = 0007C61001).
+;;;   - Every line/polygon has its own geom_ID: feature + container
+;;;     letter + shape type (e.g. 0001A02). When the same point_ID is
+;;;     measured again (a further, separate line of that feature, see
+;;;     below), that line gets the next free container letter instead
+;;;     (0001B02, 0001C02 ...). AS4TAGFROMLAYER and the GeoJson export
+;;;     repeat this check for the whole drawing (copied lines, merged
+;;;     drawings, pre-1.3.8 names such as 0001A02_2). Postholes keep their
+;;;     letter - it is their diameter.
+;;;   - maxH/minH of lines, polygons and postholes are those of the whole
+;;;     FEATURE (all measurements sharing the same ID), exactly as in
+;;;     AS4QGIS Synthesis/Psyche - not of the single line.
+;;;   - The code column is normalized as in AS4QGIS Synthesis: spaces
+;;;     are removed, an empty code becomes "---".
+;;;   - Discarded measurements: a file "<name>_void.csv" next to the
+;;;     input file "<name>.csv/.txt/.asc" lists input lines (exact
+;;;     copies) that are to be ignored; each listed line cancels one
+;;;     occurrence of that line in the input. Written by hand or by any
+;;;     other tool.
 ;;;   - point_IDs that are NOT a valid ArchSurv code but consist only of
 ;;;     digits plus at least one of '.', '-', '_' are treated as free
 ;;;     station points (e.g. total-station backsight/orientation
 ;;;     coordinates) and get the station symbol automatically.
 ;;;   - Shape type '61'/'06' (posthole) generates a 32-vertex circular
-;;;     polygon instead of a plain point; the container letter sets the
-;;;     diameter (A = 1 cm ... Z = 26 cm), matching the AS4QGIS algorithm.
-;;;     These 32 generated vertices are NOT added to the vertices layer,
-;;;     since they are synthetic, not measured points.
+;;;     polygon; the container letter sets the diameter (A = 1 cm ...
+;;;     Z = 26 cm), matching the AS4QGIS algorithm. The measured centre
+;;;     additionally gets a height symbol (shptype_n "height", as in
+;;;     AS4QGIS pointdata). The 32 generated vertices are NOT added to
+;;;     the vertices layer, since they are synthetic, not measured points.
 ;;;   - Shape type '00' (section nail) is treated as a line-forming type:
 ;;;     points sharing the same feature+container form a polyline, and
 ;;;     each point additionally receives a section-nail symbol.
@@ -136,17 +163,17 @@
 ;;;
 ;;; Layer conventions:
 ;;;   - Every AS4CAD-managed layer (as opposed to the per-feature layers
-;;;     named after the field chosen in AS4SETLAYER) starts with the
+;;;     named after the field chosen in AS4SETTINGS' Layerstructure step) starts with the
 ;;;     prefix "as4_": the label/text layers (as4_txt_heights,
 ;;;     as4_txt_samples, as4_txt_finds, as4_txt_section-nails,
 ;;;     as4_txt_3d-markers, as4_txt_fixed-points, as4_txt_station,
 ;;;     as4_txt_ID), plus as4_vertices, as4_station, as4_section-nails,
 ;;;     as4_fixed-points, as4_trench_<code>, and any per-category "A"-mode
-;;;     symbol layer from AS4SETLAYER (as4_<category>_<feature>).
+;;;     symbol layer from AS4SETTINGS' Layerstructure step (as4_<category>_<feature>).
 ;;;   - as4_vertices, as4_station, as4_section-nails, as4_fixed-points and
 ;;;     as4_trench_<code> hold auxiliary/marker geometry rather than
 ;;;     per-feature data, so they are fixed names, independent of the
-;;;     AS4SETLAYER field choice. Trench boundary lines/polygons (shape
+;;;     AS4SETTINGS' Layerstructure step field choice. Trench boundary lines/polygons (shape
 ;;;     types 92/93) always go to as4_trench_<code>, where <code> is that
 ;;;     row's "code" column value.
 ;;;   - The one-per-feature "ID" label (layer as4_txt_ID) always shows the
@@ -182,24 +209,25 @@
 ;;;
 ;;; Data quality notes:
 ;;;   - A line with only 4 columns (point_ID, x, y, z, no code) is
-;;;     accepted - it is treated as if a 5th column with the value "-"
-;;;     were present, so the "code" attribute simply reads "-" for that
-;;;     row. Lines feeding fewer than 4 columns, a point_ID that is
+;;;     accepted - its "code" attribute reads "---" (the AS4QGIS value
+;;;     for "no code"). Lines feeding fewer than 4 columns, a point_ID that is
 ;;;     neither a valid ArchSurv code nor a station ID, or a structurally
 ;;;     valid point_ID whose shape-type code is not part of the known
-;;;     AS4QGIS spectrum, are all skipped and reported (both immediately
-;;;     and in a summary) on the command line.
+;;;     AS4QGIS spectrum, are all skipped and listed in the summary on
+;;;     the command line - every skipped ID once, with its count.
 ;;;   - If the same feature+container+shape-type combination (shpcontainer)
-;;;     appears twice - e.g. two people accidentally measuring into the
-;;;     same container on a long day - both measurements are kept in full;
-;;;     the sequence-number reset is detected and the points are split
-;;;     into separate lines/polygons rather than being merged into one
-;;;     geometry that jumps between the two unrelated point sets. This is
-;;;     also reported on the command line.
+;;;     appears twice - e.g. a second upper edge of the same wall measured
+;;;     with the same IDs - both measurements are kept in full; the
+;;;     sequence-number reset is detected and the points are split into
+;;;     separate lines/polygons (each with its own geom_ID, see above)
+;;;     rather than being merged into one geometry that jumps between the
+;;;     two point sets. The summary says how many were renamed.
+;;;   - Long reports (skipped lines, renamings, unusual ID lengths) are
+;;;     shortened to a count plus a few examples.
 ;;;   - AS4IMPORT writes nothing to disk beyond the drawing
 ;;;     itself; those diagnostic reports are command-line only. The
-;;;     AS4SET* settings commands are the one exception - they write the
-;;;     small settings file described above.
+;;;     AS4SETTINGS steps are the one exception - they write the small
+;;;     settings file described above.
 ;;;
 ;;; Platform notes:
 ;;;   - No (vl-load-com): that call initializes ActiveX/COM, which is
@@ -217,19 +245,20 @@
 ;; -----------------------------------------------------------------------
 ;; global settings (defaults kept intentionally small)
 ;; -----------------------------------------------------------------------
-(setq *AS4:VERSION* "1.3.7")
+(setq *AS4:VERSION* "1.3.8")
 ;; true color constants (no exact ACI equivalent) - used as the factory
 ;; default for sample (brown) and find (light blue) colors throughout
 (setq *AS4:TC-BROWN* 9127187)      ;; RGB(139,69,19)
 (setq *AS4:TC-LIGHTBLUE* 11393254) ;; RGB(173,216,230)
 
 (if (not *AS4:LAYERFIELD*)   (setq *AS4:LAYERFIELD* "ID"))
+(if (not *AS4:LAYERTPL*)     (setq *AS4:LAYERTPL* "ID_Code"))
 (if (not *AS4:VERTEXRADIUS*) (setq *AS4:VERTEXRADIUS* 0.02))
 (if (not *AS4:TEXTHEIGHT*)   (setq *AS4:TEXTHEIGHT* 0.08))
 (if (not *AS4:SYMBOLSCALE*)  (setq *AS4:SYMBOLSCALE* 0.4))
 (setq *AS4:LABELED-LAYERS* '())
 
-;; per-category layer assignment mode, set via AS4SETLAYER:
+;; per-category layer assignment mode, set via AS4SETTINGS' Layerstructure step:
 ;;   "A" - own layer, named with a category PREFIX (e.g. heights_<feature>)
 ;;   "B" - own layer, named with a category SUFFIX (e.g. <feature>_heights)
 ;;   "C" - shares the per-feature layer with that feature's lines/polygons
@@ -241,7 +270,7 @@
 (if (not *AS4:MODE-SECTIONS*) (setq *AS4:MODE-SECTIONS* "B"))
 (if (not *AS4:MODE-FIXED*)    (setq *AS4:MODE-FIXED* "D"))
 
-;; per-symbol-type appearance, set via AS4SETSYMBOL. Shape is one of
+;; per-symbol-type appearance, set via AS4SETTINGS' Symbol step. Shape is one of
 ;; "Circle"/"Triangle"/"Square"/"Hexagon"; marker (the centre mark) is one
 ;; of "Crosshair"/"X"/"Dot"/"Circle". Colors are (group . value) pairs,
 ;; group 62 = ACI index, group 420 = true color. Height and Section nail
@@ -271,7 +300,7 @@
 (if (not *AS4:COLOR-MARKER3D*)      (setq *AS4:COLOR-MARKER3D* (cons 62 6))) ;; magenta
 (if (not *AS4:CROSSCOLOR-MARKER3D*) (setq *AS4:CROSSCOLOR-MARKER3D* (cons 62 7))) ;; white
 
-;; per-shptype-group line/polygon appearance, set via AS4SETVECTOR. Each
+;; per-shptype-group line/polygon appearance, set via AS4SETTINGS' Vector step. Each
 ;; VCOLOR is a (group . value) color pair or nil (ByLayer, no override);
 ;; each VLW is a lineweight in hundredths of mm (e.g. 60 = 0.60 mm) or nil
 ;; (ByLayer, no override).
@@ -286,9 +315,9 @@
 (if (not *AS4:VCOLOR-SECTION*) (setq *AS4:VCOLOR-SECTION* nil))
 (if (not *AS4:VLW-SECTION*)    (setq *AS4:VLW-SECTION* nil))
 
-;; per-symbol-type label text size and color, set via AS4SETTEXT. Covers
+;; per-symbol-type label text size and color, set via AS4SETTINGS' Text step. Covers
 ;; all seven labelled symbol types, including Height and Section nail
-;; (which AS4SETSYMBOL does not cover for shape/marker, since their
+;; (which AS4SETTINGS' Symbol step does not cover for shape/marker, since their
 ;; geometry is purpose-built - but their labels are ordinary text like
 ;; every other symbol's). TEXTCOLOR defaults match each symbol's own
 ;; default color; TEXTSIZE defaults to 0.08 except Height, which stays
@@ -307,7 +336,7 @@
 (if (not *AS4:TEXTCOLOR-MARKER3D*) (setq *AS4:TEXTCOLOR-MARKER3D* (cons 62 6)))
 (if (not *AS4:TEXTSIZE-SECTION*)  (setq *AS4:TEXTSIZE-SECTION* 0.08))
 
-;; export defaults, set via AS4SETXPORT
+;; export defaults, set via AS4SETTINGS' Export step
 (if (not *AS4:XPORT-FORMAT*) (setq *AS4:XPORT-FORMAT* "Raw"))
 (if (not *AS4:XPORT-EPSG*)   (setq *AS4:XPORT-EPSG* ""))
 
@@ -337,10 +366,10 @@
 ;; be re-entered after every restart.
 ;;   - Project level: saved next to the current drawing (DWGPREFIX), so
 ;;     it follows that project/folder. Always saved automatically by
-;;     AS4SETSYMBOL/AS4SETLAYER.
+;;     AS4SETTINGS' Symbol step/AS4SETTINGS' Layerstructure step.
 ;;   - Global level: saved in the user's home directory, so it applies to
 ;;     every project as a fallback default. Only saved when the user
-;;     opts in at the end of AS4SETSYMBOL/AS4SETLAYER.
+;;     opts in at the end of AS4SETTINGS' Symbol step/AS4SETTINGS' Layerstructure step.
 ;; On load, global settings are applied first (as the base), then project
 ;; settings override them if present - so a project's own choices always
 ;; win over the global default.
@@ -383,6 +412,7 @@
       (if f
         (progn
           (write-line (strcat "LAYERFIELD=" *AS4:LAYERFIELD*) f)
+          (write-line (strcat "LAYERTPL=" *AS4:LAYERTPL*) f)
           (write-line (strcat "VERTEXRADIUS=" (rtos *AS4:VERTEXRADIUS* 2 3)) f)
           (write-line (strcat "TEXTHEIGHT=" (rtos *AS4:TEXTHEIGHT* 2 3)) f)
           (write-line (strcat "SYMBOLSCALE=" (rtos *AS4:SYMBOLSCALE* 2 3)) f)
@@ -450,6 +480,7 @@
 (defun AS4:apply-setting (key val)
   (cond
     ((= key "LAYERFIELD") (setq *AS4:LAYERFIELD* val))
+    ((= key "LAYERTPL") (if (> (strlen val) 0) (setq *AS4:LAYERTPL* val)))
     ((= key "VERTEXRADIUS") (setq *AS4:VERTEXRADIUS* (atof val)))
     ((= key "TEXTHEIGHT") (setq *AS4:TEXTHEIGHT* (atof val)))
     ((= key "SYMBOLSCALE") (setq *AS4:SYMBOLSCALE* (atof val)))
@@ -580,6 +611,7 @@
 ;; internal - AS4SETTINGS' "Default" step
 (defun AS4:set-default ( / oldiso gkw)
   (setq *AS4:LAYERFIELD* "ID")
+  (setq *AS4:LAYERTPL* "ID_Code")
   (setq *AS4:VERTEXRADIUS* 0.02)
   (setq *AS4:TEXTHEIGHT* 0.08)
   (setq *AS4:SYMBOLSCALE* 0.4)
@@ -623,8 +655,8 @@
   (princ)
 )
 
-;; AS4SETXPORT - default output format for AS4XPORTPOINTDATACSV and
-;; default EPSG code for AS4XPORTGISGEOJSON, so neither has to be
+;; AS4SETTINGS' Export step - default output format for AS4XPORT Csv and
+;; default EPSG code for AS4XPORT GeoJson, so neither has to be
 ;; re-entered on every export. Both remain overridable per run - this
 ;; only changes what appears as the <default> in each prompt.
 ;; internal - AS4SETTINGS' "Export" step
@@ -632,11 +664,11 @@
   (setq oldiso (AS4:suppress-autocomplete))
   (initget "Raw Schema")
   (setq fkw (getkword (strcat
-    "\nDefault output format for AS4XPORTPOINTDATACSV [Raw/Schema] <" *AS4:XPORT-FORMAT* ">: ")))
+    "\nDefault output format for AS4XPORT Csv [Raw/Schema] <" *AS4:XPORT-FORMAT* ">: ")))
   (if fkw (setq *AS4:XPORT-FORMAT* fkw))
 
   (setq epsg (getstring (strcat
-    "\nDefault EPSG code for AS4XPORTGISGEOJSON, or Enter for none (always ask) <"
+    "\nDefault EPSG code for AS4XPORT GeoJson, or Enter for none (always ask) <"
     (if (> (strlen *AS4:XPORT-EPSG*) 0) *AS4:XPORT-EPSG* "none") ">: ")))
   (if (> (strlen epsg) 0)
     (progn
@@ -661,7 +693,8 @@
 
 (defun c:AS4STATUS ()
   (princ (strcat "\nAS4CAD version: " *AS4:VERSION*))
-  (princ (strcat "\nLayer field:  " *AS4:LAYERFIELD*))
+  (princ (strcat "\nLayer field:  " *AS4:LAYERFIELD*
+                 (if (= *AS4:LAYERFIELD* "Template") (strcat "  " *AS4:LAYERTPL*) "")))
   (princ (strcat "\nVertex radius: " (rtos *AS4:VERTEXRADIUS* 2 3)))
   (princ (strcat "\nText height:   " (rtos *AS4:TEXTHEIGHT* 2 3)))
   (princ (strcat "\nSymbol scale:  " (rtos *AS4:SYMBOLSCALE* 2 3)))
@@ -684,6 +717,7 @@
         ((= *AS4:LAYERFIELD* "code_ID") "CodeIDstr")
         ((= *AS4:LAYERFIELD* "IDnumcode") "IDnumCode")
         ((= *AS4:LAYERFIELD* "codeIDnum") "CodeIDnum")
+        ((= *AS4:LAYERFIELD* "Template") "Template")
         (t "IDnum"))
 )
 
@@ -693,7 +727,7 @@
 ;; vl-filename-mktemp produce a writable, valid path (sandbox
 ;; restrictions). Plain command-line prompts have no such dependency and
 ;; work identically everywhere.
-;; Keyword names such as AS4SETLAYER's field choice are chosen so that
+;; Keyword names such as AS4SETTINGS' Layerstructure step's field choice are chosen so that
 ;; none is a text prefix of another (IDnum/IDstr/IDcode/codeID rather
 ;; than ID/IDstring/IDcode/codeID) - with "ID" as its own keyword AND a
 ;; prefix of "IDstring"/"IDcode", the command-line's dynamic-input
@@ -714,7 +748,7 @@
   (if old (vl-catch-all-apply 'setvar (list "INPUTSEARCHOPTIONS" old)))
 )
 
-;; AS4SETLAYER - all layer-related choices in one pass: first, which field
+;; AS4SETTINGS' Layerstructure step - all layer-related choices in one pass: first, which field
 ;; names the per-feature layer that lines/polygons (and any "C"-mode
 ;; symbols below) land on; then a quick A/B/C/D prompt per point category,
 ;; deciding where that category's symbols go. Each prompt spells out what
@@ -737,11 +771,24 @@
 ;; command name, so this class of bug can't resurface with a future word
 ;; choice.
 ;; internal - AS4SETTINGS' "Layerstructure" step
-(defun AS4:set-layer ( / kw oldiso gkw)
+(defun AS4:set-layer ( / kw oldiso gkw tpl)
   (setq oldiso (AS4:suppress-autocomplete))
-  (initget "IDnum IDstr IDnumCode IDstrCode CodeIDnum CodeIDstr")
+  (initget "IDnum IDstr IDnumCode IDstrCode CodeIDnum CodeIDstr Template")
   (setq kw (getkword
-    (strcat "\nWhich field names the per-feature layer? [IDnum/IDstr/IDnumCode/IDstrCode/CodeIDnum/CodeIDstr] <" (AS4:layerfield-display) ">: ")))
+    (strcat "\nWhich field names the per-feature layer? [IDnum/IDstr/IDnumCode/IDstrCode/CodeIDnum/CodeIDstr/Template] <" (AS4:layerfield-display) ">: ")))
+  (if (= kw "Template")
+    (progn
+      (princ "\nLayer name template - parts joined by _ (or - . space ...):")
+      (princ "\n  ID = feature number (193), IDstr = 4 digits (0193), Code = the code,")
+      (princ "\n  *text* = fixed text, e.g. *202616*_ID_Code_*RZ* -> 202616_193_VF_RZ")
+      (setq tpl (AS4:trim (getstring T (strcat "\nTemplate <" *AS4:LAYERTPL* ">: "))))
+      (if (> (strlen tpl) 0) (setq *AS4:LAYERTPL* tpl))
+      (if (not (AS4:tpl-has-id *AS4:LAYERTPL*))
+        (princ "\nNote: the template has no ID or IDstr part - every feature would land on the same layer.")
+      )
+      (princ (strcat "\nExample: feature 193, code VF -> " (AS4:layer-from-tpl *AS4:LAYERTPL* 193 "0193" "VF")))
+    )
+  )
   (cond
     ((= kw "IDnum") (setq *AS4:LAYERFIELD* "ID"))
     ((= kw "IDstr") (setq *AS4:LAYERFIELD* "IDstring"))
@@ -749,6 +796,7 @@
     ((= kw "IDstrCode") (setq *AS4:LAYERFIELD* "ID_code"))
     ((= kw "CodeIDnum") (setq *AS4:LAYERFIELD* "codeIDnum"))
     ((= kw "CodeIDstr") (setq *AS4:LAYERFIELD* "code_ID"))
+    ((= kw "Template") (setq *AS4:LAYERFIELD* "Template"))
   )
   (initget "A B C D")
   (setq kw (getkword (strcat
@@ -794,7 +842,7 @@
   (princ)
 )
 
-;; shared prompt helpers for AS4SETSYMBOL / AS4SETVECTOR / AS4SETTEXT
+;; shared prompt helpers for AS4SETTINGS' Symbol step / AS4SETTINGS' Vector step / AS4SETTINGS' Text step
 (setq *AS4:ACI-LEGEND* "1=red 2=yellow 3=green 4=cyan 5=blue 6=magenta 7=white/black 8=dark grey 9=light grey 250=very dark grey")
 
 (defun AS4:aci-display (colorspec)
@@ -832,14 +880,14 @@
   (cond ((not v) current) ((= v 0.0) nil) (t (fix (+ 0.5 (* v 100.0)))))
 )
 
-;; AS4SETSYMBOL - shape, center marker, colors, vertex marker radius and
+;; AS4SETTINGS' Symbol step - shape, center marker, colors, vertex marker radius and
 ;; symbol scale for the five customizable point symbols (Fixed/Station/
 ;; Sample/Find/3D-marker). Height and Section nail are not covered here -
 ;; their designs (apex-at-coordinate triangle, crossing-point-at-
 ;; coordinate X) are purpose-built and do not fit the generic "shape +
 ;; centered marker" model, though they do share the vertex radius/symbol
 ;; scale settings. Label text size/color for all seven labelled symbol
-;; types (including Height and Section nail) live in AS4SETTEXT instead.
+;; types (including Height and Section nail) live in AS4SETTINGS' Text step instead.
 ;; internal - AS4SETTINGS' "Symbol" step
 (defun AS4:set-symbol ( / oldiso gkw vr ss)
   (setq oldiso (AS4:suppress-autocomplete))
@@ -877,7 +925,7 @@
   (princ)
 )
 
-;; AS4SETVECTOR - color and lineweight for the five line/polygon shape-
+;; AS4SETTINGS' Vector step - color and lineweight for the five line/polygon shape-
 ;; type groups: feature (02/03/61), sample (52/53), find (72/73), trench
 ;; (92/93) and section nail lines (00). Entering 0 for color or
 ;; lineweight clears that override back to ByLayer - new geometry on that
@@ -918,10 +966,10 @@
   (if (and v (> v 0.0)) v current)
 )
 
-;; AS4SETTEXT - label text height and ACI color for each of the seven
+;; AS4SETTINGS' Text step - label text height and ACI color for each of the seven
 ;; labelled symbol types (Fixed/Station/Sample/Find/Height/3D-marker/
 ;; Section nail). Height and Section nail are included here even though
-;; AS4SETSYMBOL does not cover their shape - their labels are ordinary
+;; AS4SETTINGS' Symbol step does not cover their shape - their labels are ordinary
 ;; text like every other symbol's.
 ;; internal - AS4SETTINGS' "Text" step
 (defun AS4:set-text ( / oldiso gkw)
@@ -973,7 +1021,7 @@
 ;; strips surrounding whitespace, then one matching pair of surrounding
 ;; double-quotes if present (some spreadsheet/device exports quote
 ;; every field, or just fields containing the delimiter character) -
-;; without this, a quoted point_ID would fail its 10-character length
+;; without this, a quoted point_ID would fail its point_ID
 ;; check and be skipped, and a quoted numeric field would make atof
 ;; silently return 0.0 rather than the real coordinate. A second
 ;; whitespace trim afterward catches e.g. " VF " that was inside the
@@ -1051,7 +1099,7 @@
 )
 
 ;; a point_ID is a "station" ID if it consists only of digits and at least
-;; one of '.', '-', '_' - such an ID can never be a valid 10-character
+;; one of '.', '-', '_' - such an ID can never be a valid
 ;; ArchSurv code (which uses digits + one letter only).
 (defun AS4:station-id-p (s / i ch ok hasspecial)
   (setq i 1 ok T hasspecial nil)
@@ -1069,16 +1117,40 @@
 
 ;; -----------------------------------------------------------------------
 ;; ArchSurv point_ID parsing: XXXX Y ZZ 001
+;; The container letter is the anchor: the digits to its left are the
+;; feature number (4 to 6 digits), the 2 digits after it the shape type,
+;; everything after those the sequence number (3 to 6 digits). The
+;; classic 10-character ID (4 + 1 + 2 + 3) is the shortest valid form.
+;; Returns (feature container shptype seq featurelen seqlen) or nil:
+;;   feature    normalized: leading zeros dropped, then padded to at least
+;;              4 digits (000041 and 0041 are the same feature, "0041")
+;;   container  the letter, upper case (a lower-case letter counts too)
+;;   seq        the sequence number as an integer
+;;   featurelen, seqlen  the digit counts as typed (for the length check)
 ;; -----------------------------------------------------------------------
-(defun AS4:parse-id (id / feature container shptype seq)
-  (if (and (= (strlen id) 10) (AS4:digits-p (substr id 1 4)))
-    (progn
-      (setq feature   (substr id 1 4)
-            container (substr id 5 1)
-            shptype   (substr id 6 2)
-            seq       (atoi (substr id 8 3)))
-      (list feature container shptype seq)
-    )
+(defun AS4:letter-p (ch / a)
+  (setq a (if (> (strlen ch) 0) (ascii ch) 0))
+  (or (and (>= a 65) (<= a 90)) (and (>= a 97) (<= a 122)))
+)
+
+(defun AS4:parse-id (id / n p flen seqs)
+  (setq n (strlen id) p 1)
+  (while (and (<= p n) (AS4:digits-p (substr id p 1))) (setq p (1+ p)))
+  ;; p = position of the first non-digit character = the container letter
+  (setq flen (1- p))
+  (if (and (>= flen 4) (<= flen 6)
+           (<= (+ p 2) n)
+           (AS4:letter-p (substr id p 1))
+           (AS4:digits-p (substr id (1+ p) 2))
+           (setq seqs (substr id (+ p 3)))
+           (>= (strlen seqs) 3) (<= (strlen seqs) 6)
+           (AS4:digits-p seqs))
+    (list (AS4:pad4 (atoi (substr id 1 flen)))
+          (strcase (substr id p 1))
+          (substr id (1+ p) 2)
+          (atoi seqs)
+          flen
+          (strlen seqs))
     nil
   )
 )
@@ -1095,7 +1167,7 @@
 )
 
 ;; color/lineweight override for line and polygon types, set via
-;; AS4SETVECTOR. Returns (colorspec-or-nil lineweight-or-nil):
+;; AS4SETTINGS' Vector step. Returns (colorspec-or-nil lineweight-or-nil):
 ;;   colorspec, if present, is a (group . value) pair (62=ACI, 420=true
 ;;   color); nil means ByLayer/no override for that property.
 (defun AS4:line-style (shptype)
@@ -1123,6 +1195,35 @@
       (if lw (setq lst (append lst (list (cons 370 lw)))))
       lst
     )
+  )
+)
+
+;; code column value, normalized exactly as AS4QGIS Synthesis does it:
+;; every space removed, an empty code becomes "---"
+(defun AS4:norm-code (s / out i ch)
+  (setq out "" i 1)
+  (if (not s) (setq s ""))
+  (while (<= i (strlen s))
+    (setq ch (substr s i 1))
+    (if (/= ch " ") (setq out (strcat out ch)))
+    (setq i (1+ i))
+  )
+  (if (= out "") "---" out)
+)
+
+;; "shptype_n" attribute value of a POINT symbol, using exactly the words
+;; AS4QGIS Synthesis writes into its pointdata layer (a posthole centre is
+;; a "height" there too). Line/polygon/vertex types are not part of that
+;; layer and keep the descriptive AS4:shptype-name text.
+(defun AS4:shptype-n (shptype)
+  (cond
+    ((member shptype '("01" "61" "06")) "height")
+    ((= shptype "51") "sample")
+    ((= shptype "71") "find")
+    ((= shptype "81") "photogrammetry")
+    ((= shptype "00") "section")
+    ((= shptype "91") "fixed_point")
+    (t (AS4:shptype-name shptype))
   )
 )
 
@@ -1206,26 +1307,26 @@
   name
 )
 
-;; resolves a point symbol's target layer from its AS4SETLAYER mode:
+;; resolves a point symbol's target layer from its AS4SETTINGS' Layerstructure step mode:
 ;;   "A" -> its own layer, named "as4_" + category prefix + a clean ID
 ;;          (the fixed "as4_" pre-prefix keeps every AS4CAD-generated
 ;;          layer sorted together in the layer list, regardless of
 ;;          category)
 ;;   "B" -> its own layer, named with a clean ID + category suffix
 ;;   "C" -> the per-feature layer (shared with that feature's lines,
-;;          named per whatever AS4LAYERFIELD field is selected)
+;;          named per whatever the layer field field is selected)
 ;;   "D" -> one fixed collective layer, regardless of feature
 ;;   "E" -> (samples/finds only) one layer per individual measurement,
 ;;          named "as4_" + singular category + "-" + running number +
 ;;          "_" + a clean ID
 ;; "cleanid" is deliberately NOT the same value as "layername": layername
-;; follows whatever field AS4SETLAYER's first question selected, which
+;; follows whatever field AS4SETTINGS' Layerstructure step's first question selected, which
 ;; may be a composite like "0243_GR" (ID+code) - appropriate for mode C,
 ;; where the symbol must share the exact same layer as that feature's
 ;; lines, but redundant/confusing for A/B/E, which already carry their
 ;; own category prefix/suffix as the distinguishing part of the name.
 ;; cleanid is always just the plain ID: the unpadded number if
-;; AS4LAYERFIELD is number-based (ID/IDnumcode/codeIDnum), or the
+;; the layer field is number-based (ID/IDnumcode/codeIDnum), or the
 ;; 4-digit padded string if it is string-based (IDstring/ID_code/code_ID).
 (defun AS4:point-layer (mode layername cleanid prefix suffix collective esingular seq)
   (cond
@@ -1238,9 +1339,10 @@
 )
 
 ;; the plain, code-free ID matching whichever "family" (numeric or
-;; zero-padded string) AS4LAYERFIELD is currently set to - see AS4:point-layer
+;; zero-padded string) the layer field is currently set to - see AS4:point-layer
 (defun AS4:clean-id (idnum idstring)
-  (if (member *AS4:LAYERFIELD* '("ID" "IDnumcode" "codeIDnum"))
+  (if (or (member *AS4:LAYERFIELD* '("ID" "IDnumcode" "codeIDnum"))
+          (and (= *AS4:LAYERFIELD* "Template") (not (AS4:tpl-uses *AS4:LAYERTPL* "IDSTR"))))
     (itoa idnum)
     idstring
   )
@@ -1298,8 +1400,89 @@
     ((= *AS4:LAYERFIELD* "code_ID") codeid)
     ((= *AS4:LAYERFIELD* "IDnumcode") (strcat (itoa idnum) "_" code))
     ((= *AS4:LAYERFIELD* "codeIDnum") (strcat code "_" (itoa idnum)))
+    ((= *AS4:LAYERFIELD* "Template") (AS4:layer-from-tpl *AS4:LAYERTPL* idnum idstring code))
     (t idstring)
   )
+)
+
+;; -----------------------------------------------------------------------
+;; layer name template (AS4SETTINGS > Layerstructure > Template). Same
+;; syntax as AS4TABLE's Name step: parts separated by the first of
+;; _ - . / space | : ; (outside *...*), and per part
+;;   ID    = feature number without leading zeros (193)
+;;   IDstr = feature number with at least 4 digits (0193)
+;;   Code  = the code
+;;   *text* = fixed text (may contain separators); any other word is
+;;   taken literally, too
+;; e.g. *202616*_ID_Code_*RZ* -> 202616_193_VF_RZ
+;; -----------------------------------------------------------------------
+(defun AS4:tpl-part-kind (p)
+  (cond ((AS4:tbl-quoted p) "TEXT")
+        ((= (strcase p) "ID") "ID")
+        ((= (strcase p) "IDSTR") "IDSTR")
+        ((= (strcase p) "CODE") "CODE")
+        (T "TEXT"))
+)
+(defun AS4:tpl-text (p) (cond ((AS4:tbl-quoted p)) (T p)))
+
+;; true if the template has a part of that kind
+(defun AS4:tpl-uses (tpl kind / res p)
+  (foreach p (cadr (AS4:tbl-name-parse tpl))
+    (if (= (AS4:tpl-part-kind p) kind) (setq res T)))
+  res
+)
+(defun AS4:tpl-has-id (tpl) (or (AS4:tpl-uses tpl "ID") (AS4:tpl-uses tpl "IDSTR")))
+
+(defun AS4:layer-from-tpl (tpl idnum idstring code / pr sep out first p k v)
+  (setq pr (AS4:tbl-name-parse tpl) sep (car pr) out "" first T)
+  (if (not sep) (setq sep "_"))
+  (foreach p (cadr pr)
+    (setq k (AS4:tpl-part-kind p))
+    (setq v (cond ((= k "ID") (itoa idnum)) ((= k "IDSTR") idstring)
+                  ((= k "CODE") code) (T (AS4:tpl-text p))))
+    (if (> (strlen v) 0)
+      (setq out (if first v (strcat out sep v)) first nil))
+  )
+  (setq out (AS4:tbl-clean-name out))
+  (if (= out "") idstring out)
+)
+
+;; reads a layer name made with the template back: (idnum . code), or nil
+;; if the name does not fit. Fixed parts must match exactly (case
+;; ignored), ID/IDstr must be digits; the code may be missing from the
+;; template (then "").
+(defun AS4:layer-id-from-tpl (lname tpl / pr sep parts n ok idnum code i p k txt rest nxt v)
+  (setq pr (AS4:tbl-name-parse tpl) sep (car pr) parts (cadr pr))
+  (if (not sep) (setq sep "_"))
+  (setq n (length parts) i 0 rest lname ok T idnum nil code "")
+  (while (and ok (< i n))
+    (setq p (nth i parts) k (AS4:tpl-part-kind p))
+    (if (= k "TEXT")
+      (progn
+        (setq txt (AS4:tbl-clean-name (AS4:tpl-text p)))
+        (if (= (strcase (substr rest 1 (strlen txt))) (strcase txt))
+          (setq rest (substr rest (1+ (strlen txt))))
+          (setq ok nil))
+      )
+      (progn
+        ;; a variable part runs up to the next separator (the last part
+        ;; up to the end of the name)
+        (setq nxt (if (< i (1- n)) (vl-string-search sep rest) nil))
+        (setq v (if nxt (substr rest 1 nxt) rest))
+        (setq rest (if nxt (substr rest (1+ nxt)) ""))
+        (cond
+          ((or (= k "ID") (= k "IDSTR"))
+            (if (and (> (strlen v) 0) (AS4:digits-p v)) (setq idnum (atoi v)) (setq ok nil)))
+          ((= k "CODE") (setq code v))
+        )
+      )
+    )
+    ;; the separator after this part
+    (if (and ok (< i (1- n)))
+      (if (= (substr rest 1 1) sep) (setq rest (substr rest 2)) (setq ok nil)))
+    (setq i (1+ i))
+  )
+  (if (and ok idnum (= rest "")) (cons idnum code) nil)
 )
 
 ;; -----------------------------------------------------------------------
@@ -1329,7 +1512,7 @@
 
 ;; adds one "ID <IDstring>" label per generated layer, the first time that
 ;; layer is used - always shows the plain feature ID, independent of
-;; whichever field AS4SETLAYER currently uses to name the layer itself.
+;; whichever field AS4SETTINGS' Layerstructure step currently uses to name the layer itself.
 (defun AS4:label-layer-once (layername idnum pt)
   (if (not (member layername *AS4:LABELED-LAYERS*))
     (progn
@@ -1469,7 +1652,7 @@
 (setq *AS4:TAGS-STATION* '("TYPE" "SHPTYPE_N" "CODE" "ORIGINFILE"))
 (setq *AS4:TAGS-SECTIONNAIL* '("ID" "IDSTRING" "CODE" "SHPTYPE" "SHPTYPE_N" "POINT_PROP" "CONTIN_NR" "ID_CODE" "CODE_ID" "ORIGINFILE"))
 
-;; Fixed point (91): shape/marker/colors customizable via AS4SETSYMBOL.
+;; Fixed point (91): shape/marker/colors customizable via AS4SETTINGS' Symbol step.
 (defun AS4:def-fixed ()
   (AS4:ensure-block "AS4_Fixed"
     (append (AS4:symbol-geometry *AS4:SHAPE-FIXED* *AS4:MARKER-FIXED* *AS4:COLOR-FIXED* *AS4:CROSSCOLOR-FIXED*)
@@ -1480,7 +1663,7 @@
 )
 
 ;; Station point (free station / backsight coordinate): customizable via
-;; AS4SETSYMBOL, same as the other symbol types.
+;; AS4SETTINGS' Symbol step, same as the other symbol types.
 (defun AS4:def-station ()
   (AS4:ensure-block "AS4_Station"
     (append (AS4:symbol-geometry *AS4:SHAPE-STATION* *AS4:MARKER-STATION* *AS4:COLOR-STATION* *AS4:CROSSCOLOR-STATION*)
@@ -1490,7 +1673,7 @@
   )
 )
 
-;; Sample point (51): shape/marker/colors customizable via AS4SETSYMBOL.
+;; Sample point (51): shape/marker/colors customizable via AS4SETTINGS' Symbol step.
 (defun AS4:def-sample ()
   (AS4:ensure-block "AS4_Sample"
     (append (AS4:symbol-geometry *AS4:SHAPE-SAMPLE* *AS4:MARKER-SAMPLE* *AS4:COLOR-SAMPLE* *AS4:CROSSCOLOR-SAMPLE*)
@@ -1500,7 +1683,7 @@
   )
 )
 
-;; Find point (71): shape/marker/colors customizable via AS4SETSYMBOL.
+;; Find point (71): shape/marker/colors customizable via AS4SETTINGS' Symbol step.
 (defun AS4:def-find ()
   (AS4:ensure-block "AS4_Find"
     (append (AS4:symbol-geometry *AS4:SHAPE-FIND* *AS4:MARKER-FIND* *AS4:COLOR-FIND* *AS4:CROSSCOLOR-FIND*)
@@ -1511,7 +1694,7 @@
 )
 
 ;; 3D marker (81, e.g. photogrammetry target): shape/marker/colors
-;; customizable via AS4SETSYMBOL.
+;; customizable via AS4SETTINGS' Symbol step.
 (defun AS4:def-marker3d ()
   (AS4:ensure-block "AS4_Marker3D"
     (append (AS4:symbol-geometry *AS4:SHAPE-MARKER3D* *AS4:MARKER-MARKER3D* *AS4:COLOR-MARKER3D* *AS4:CROSSCOLOR-MARKER3D*)
@@ -1704,276 +1887,236 @@
   (reverse runs)
 )
 
-(defun AS4:run-import (originfile / f line parts pid xv yv zv code parsed
-                        feature container shptype seq idnum idstring idcode codeid
-                        cat layername pt ent groups key grp gdata sorted
-                        gfeature gcontainer gshptype gcat glayer zvals maxh minh
-                        firstpt closed flags header vname style radius
-                        skipcount skiplog pblk stationcount
-                        runlist runcount runidx run splitlog symlayer p s c sc)
-
-  (AS4:define-all-symbols)
-
-  (setq groups '())
-  (setq skipcount 0)
-  (setq stationcount 0)
-  (setq skiplog '())
-  (setq splitlog '())
-  (setq *AS4:LABELED-LAYERS* '())
-  (setq *AS4:COUNTS* '())
-
-  (setq f (open originfile "r"))
-  (if (not f)
-    (progn (princ "\nCould not open file.") (princ) (exit))
+;; -----------------------------------------------------------------------
+;; discarded measurements: "<name>_void.csv" next to the input file. Each
+;; line in it is an exact copy of an input line that is to be ignored;
+;; every listed line cancels ONE occurrence of that line in the input (a
+;; point_ID alone would not do: the same ID measured again on purpose
+;; starts a new line, see AS4:split-runs). Written by hand or by any
+;; other tool.
+;; -----------------------------------------------------------------------
+;; input path without its extension (the last "." after the last folder
+;; separator) + "_void.csv"
+(defun AS4:void-path (path / i cut ch)
+  (setq i (strlen path) cut nil)
+  (while (and (> i 0) (not cut) (not (member (setq ch (substr path i 1)) '("/" "\\"))))
+    (if (= ch ".") (setq cut i))
+    (setq i (1- i))
   )
+  (strcat (if cut (substr path 1 (1- cut)) path) "_void.csv")
+)
 
-  (while (setq line (read-line f))
-    (setq line (AS4:rtrim line))
-    (if (> (strlen line) 0)
-      (progn
-        (setq parts (AS4:split-auto line))
-        ;; a 4-column line (no code field) is accepted - treated as if a
-        ;; 5th column with value "-" were present
-        (if (= (length parts) 4) (setq parts (append parts (list "-"))))
-        (if (>= (length parts) 5)
-          (progn
-            (setq pid  (AS4:rtrim (nth 0 parts))
-                  xv   (AS4:safe-atof (nth 1 parts))
-                  yv   (AS4:safe-atof (nth 2 parts))
-                  zv   (AS4:safe-atof (nth 3 parts))
-                  code (AS4:rtrim (nth 4 parts)))
-            (setq pt (list xv yv zv))
-
-            (cond
-              ;; --- station point: numeric ID with '.', '-' or '_' ---
-              ((AS4:station-id-p pid)
-                (AS4:ensure-layer "as4_station")
-                (AS4:ensure-layer "as4_txt_station")
-                (setq ent (AS4:insert-symbol-labeled "AS4_Station" pt "as4_station" "as4_txt_station"
-                            pid (car *AS4:TEXTCOLOR-STATION*) (cdr *AS4:TEXTCOLOR-STATION*) *AS4:TEXTSIZE-STATION* pid
-                            (list (cons "TYPE" "station") (cons "SHPTYPE_N" "station_setup")
-                                  (cons "CODE" code) (cons "ORIGINFILE" originfile))))
-                (AS4:add-xdata ent (list
-                  (cons "point_ID" pid) (cons "type" "station")
-                  (cons "shptype_n" "station_setup")
-                  (cons "code" code) (cons "originfile" originfile)))
-                (setq stationcount (1+ stationcount))
-                (setq *AS4:COUNTS* (AS4:bump-assoc "station" *AS4:COUNTS*))
-              )
-
-              ;; --- regular ArchSurv point_ID ---
-              (T
-                (setq parsed (AS4:parse-id pid))
-                (if parsed
-                  (progn
-                    (setq feature   (nth 0 parsed)
-                          container (nth 1 parsed)
-                          shptype   (nth 2 parsed)
-                          seq       (nth 3 parsed))
-                    (setq idnum    (atoi feature)
-                          idstring feature
-                          idcode   (strcat feature "_" code)
-                          codeid   (strcat code "_" feature))
-                    (setq cat (AS4:category shptype))
-                    (setq layername (AS4:ensure-layer
-                      (AS4:layer-value idnum idstring idcode codeid code)))
-
-                    (cond
-                      ;; --- standalone point (pointdata) ---
-                      ((= cat "point")
-                        (cond
-                          ((= shptype "91")
-                            (setq symlayer (AS4:point-layer *AS4:MODE-FIXED* layername (AS4:clean-id idnum idstring) "fixed_" "_fixed" "as4_fixed-points" "fixed" seq))
-                            (AS4:ensure-layer "as4_txt_fixed-points")
-                            (setq ent (AS4:insert-symbol-labeled "AS4_Fixed" pt symlayer "as4_txt_fixed-points"
-                                        (strcat "fix_" (itoa seq)) (car *AS4:TEXTCOLOR-FIXED*) (cdr *AS4:TEXTCOLOR-FIXED*) *AS4:TEXTSIZE-FIXED* pid
-                                        (list (cons "ID" idnum) (cons "IDSTRING" idstring) (cons "CODE" code)
-                                              (cons "SHPTYPE" shptype) (cons "SHPTYPE_N" (AS4:shptype-name shptype))
-                                              (cons "POINT_PROP" container) (cons "CONTIN_NR" seq)
-                                              (cons "ID_CODE" idcode) (cons "CODE_ID" codeid) (cons "ORIGINFILE" originfile))))
-                          )
-                          ((= shptype "51")
-                            (setq symlayer (AS4:point-layer *AS4:MODE-SAMPLES* layername (AS4:clean-id idnum idstring) "samples_" "_sample" "as4_samples" "sample" seq))
-                            (AS4:ensure-layer "as4_txt_samples")
-                            (setq ent (AS4:insert-symbol-labeled "AS4_Sample" pt symlayer "as4_txt_samples"
-                                        (strcat "sample_" (itoa seq)) (car *AS4:TEXTCOLOR-SAMPLE*) (cdr *AS4:TEXTCOLOR-SAMPLE*) *AS4:TEXTSIZE-SAMPLE* pid
-                                        (list (cons "ID" idnum) (cons "IDSTRING" idstring) (cons "CODE" code)
-                                              (cons "SHPTYPE" shptype) (cons "SHPTYPE_N" (AS4:shptype-name shptype))
-                                              (cons "POINT_PROP" container) (cons "CONTIN_NR" seq)
-                                              (cons "ID_CODE" idcode) (cons "CODE_ID" codeid) (cons "ORIGINFILE" originfile)
-                                              (cons "F_MA_S_ME" (AS4:material-method shptype container)))))
-                          )
-                          ((= shptype "71")
-                            (setq symlayer (AS4:point-layer *AS4:MODE-FINDS* layername (AS4:clean-id idnum idstring) "finds_" "_find" "as4_finds" "find" seq))
-                            (AS4:ensure-layer "as4_txt_finds")
-                            (setq ent (AS4:insert-symbol-labeled "AS4_Find" pt symlayer "as4_txt_finds"
-                                        (strcat "find_" (itoa seq)) (car *AS4:TEXTCOLOR-FIND*) (cdr *AS4:TEXTCOLOR-FIND*) *AS4:TEXTSIZE-FIND* pid
-                                        (list (cons "ID" idnum) (cons "IDSTRING" idstring) (cons "CODE" code)
-                                              (cons "SHPTYPE" shptype) (cons "SHPTYPE_N" (AS4:shptype-name shptype))
-                                              (cons "POINT_PROP" container) (cons "CONTIN_NR" seq)
-                                              (cons "ID_CODE" idcode) (cons "CODE_ID" codeid) (cons "ORIGINFILE" originfile)
-                                              (cons "F_MA_S_ME" (AS4:material-method shptype container)))))
-                          )
-                          ((= shptype "01")
-                            (setq symlayer (AS4:point-layer *AS4:MODE-HEIGHTS* layername (AS4:clean-id idnum idstring) "heights_" "_heights" "as4_heights" "height" seq))
-                            (AS4:ensure-layer "as4_txt_heights")
-                            (setq ent (AS4:insert-symbol-labeled-centered "AS4_Height" pt symlayer "as4_txt_heights"
-                                        (rtos zv 2 2) (car *AS4:TEXTCOLOR-HEIGHT*) (cdr *AS4:TEXTCOLOR-HEIGHT*) *AS4:TEXTSIZE-HEIGHT* 0.05 pid
-                                        (list (cons "ID" idnum) (cons "IDSTRING" idstring) (cons "CODE" code)
-                                              (cons "SHPTYPE" shptype) (cons "SHPTYPE_N" (AS4:shptype-name shptype))
-                                              (cons "POINT_PROP" container) (cons "CONTIN_NR" seq)
-                                              (cons "ID_CODE" idcode) (cons "CODE_ID" codeid) (cons "ORIGINFILE" originfile))))
-                          )
-                          ((= shptype "81")
-                            (setq symlayer (AS4:point-layer *AS4:MODE-MARKERS* layername (AS4:clean-id idnum idstring) "3d-markers_" "_3D-marker" "as4_3d-markers" "3d-marker" seq))
-                            (AS4:ensure-layer "as4_txt_3d-markers")
-                            (setq ent (AS4:insert-symbol-labeled "AS4_Marker3D" pt symlayer "as4_txt_3d-markers"
-                                        (strcat (itoa idnum) "_" (itoa seq)) (car *AS4:TEXTCOLOR-MARKER3D*) (cdr *AS4:TEXTCOLOR-MARKER3D*) *AS4:TEXTSIZE-MARKER3D* pid
-                                        (list (cons "ID" idnum) (cons "IDSTRING" idstring) (cons "CODE" code)
-                                              (cons "SHPTYPE" shptype) (cons "SHPTYPE_N" (AS4:shptype-name shptype))
-                                              (cons "POINT_PROP" container) (cons "CONTIN_NR" seq)
-                                              (cons "ID_CODE" idcode) (cons "CODE_ID" codeid) (cons "ORIGINFILE" originfile))))
-                          )
-                          (t
-                            (setq ent (entmakex (list '(0 . "POINT") (cons 8 layername) (cons 10 pt))))
-                            (AS4:label-layer-once layername idnum pt)
-                          )
-                        )
-                        (AS4:add-xdata ent (append (list
-                          (cons "ID" idnum) (cons "IDstring" idstring)
-                          (cons "code" code) (cons "shptype" shptype)
-                          (cons "shptype_n" (AS4:shptype-name shptype))
-                          (cons "point_prop" container) (cons "contin-nr" seq)
-                          (cons "point_ID" pid) (cons "ID_code" idcode)
-                          (cons "code_ID" codeid) (cons "originfile" originfile))
-                          (if (or (= shptype "51") (= shptype "71"))
-                            (list (cons "f_ma/s_me" (AS4:material-method shptype container)))
-                            nil
-                          )
-                        ))
-                        (setq *AS4:COUNTS* (AS4:bump-assoc shptype *AS4:COUNTS*))
-                      )
-
-                      ;; --- posthole: synthetic 32-vertex circle, no grouping ---
-                      ((= cat "posthole")
-                        (setq radius (AS4:posthole-radius container))
-                        (setq header (AS4:make-posthole xv yv zv radius layername shptype (list
-                          (cons "ID" idnum) (cons "IDstring" idstring)
-                          (cons "code" code) (cons "shptype" shptype)
-                          (cons "shptype_n" (AS4:shptype-name shptype))
-                          (cons "point_prop" container) (cons "contin-nr" seq)
-                          (cons "point_ID" pid) (cons "geom_ID" (strcat feature container shptype))
-                          (cons "ID_code" idcode) (cons "code_ID" codeid)
-                          ;; a posthole is generated from a single measured point, so
-                          ;; its elevation "range" is just that one point's own Z
-                          (cons "maxH" zv) (cons "minH" zv)
-                          (cons "diameter_cm" (* 200.0 radius))
-                          (cons "originfile" originfile))))
-                        (AS4:label-layer-once layername idnum pt)
-                        (setq *AS4:COUNTS* (AS4:bump-assoc shptype *AS4:COUNTS*))
-                      )
-
-                      ;; --- vertex of a polyline/polygon (incl. section nail 00) ---
-                      ((or (= cat "polyline") (= cat "polygon"))
-                        (setq vname (AS4:ensure-layer "as4_vertices"))
-                        (setq ent (AS4:insert-vertex pt vname pid))
-                        (AS4:add-xdata ent (list
-                          (cons "ID" idnum) (cons "IDstring" idstring)
-                          (cons "code" code) (cons "shptype" shptype)
-                          (cons "shptype_n" (AS4:shptype-name shptype))
-                          (cons "point_prop" container) (cons "contin-nr" seq)
-                          (cons "point_ID" pid)))
-
-                        (if (= shptype "00")
-                          (progn
-                            (setq symlayer (AS4:point-layer *AS4:MODE-SECTIONS* layername (AS4:clean-id idnum idstring) "sections_" "_section" "as4_section-nails" "section" seq))
-                            (AS4:ensure-layer "as4_txt_section-nails")
-                            (setq pblk (AS4:insert-symbol-labeled "AS4_SectionNail" pt symlayer "as4_txt_section-nails"
-                                         (strcat "sec_" (itoa idnum) "_" (itoa seq)) (car *AS4:TEXTCOLOR-SECTION*) (cdr *AS4:TEXTCOLOR-SECTION*) *AS4:TEXTSIZE-SECTION* pid
-                                         (list (cons "ID" idnum) (cons "IDSTRING" idstring) (cons "CODE" code)
-                                               (cons "SHPTYPE" shptype) (cons "SHPTYPE_N" (AS4:shptype-name shptype))
-                                               (cons "POINT_PROP" container) (cons "CONTIN_NR" seq)
-                                               (cons "ID_CODE" idcode) (cons "CODE_ID" codeid) (cons "ORIGINFILE" originfile))))
-                            (AS4:add-xdata pblk (list
-                              (cons "ID" idnum) (cons "IDstring" idstring)
-                              (cons "code" code) (cons "shptype" shptype) (cons "shptype_n" (AS4:shptype-name shptype))
-                              (cons "point_prop" container) (cons "contin-nr" seq)
-                              (cons "ID_code" idcode) (cons "code_ID" codeid) (cons "originfile" originfile)
-                              (cons "point_ID" pid)))
-                          )
-                          (AS4:label-layer-once layername idnum pt)
-                        )
-
-                        (setq key (strcat feature container shptype))
-                        (setq grp (assoc key groups))
-                        (setq gdata (list seq xv yv zv code layername idnum idstring idcode codeid feature container shptype))
-                        (if grp
-                          (setq groups (subst
-                            (cons key (cons gdata (cdr grp))) grp groups))
-                          (setq groups (cons (cons key (list gdata)) groups))
-                        )
-                      )
-
-                      ;; --- unrecognized shape type: structurally valid point_ID
-                      ;; (10 chars, digits+letter+digits) but the 2-digit shape
-                      ;; type code is not part of the known AS4QGIS spectrum ---
-                      (t
-                        (princ (strcat "\nUnrecognized shape type '" shptype "' skipped: " pid))
-                        (setq skipcount (1+ skipcount))
-                        (setq skiplog (cons (strcat pid " | unrecognized shape type " shptype) skiplog))
-                      )
-                    )
-                  )
-                  (progn
-                    (princ (strcat "\nInvalid point_ID skipped: " pid))
-                    (setq skipcount (1+ skipcount))
-                    (setq skiplog (cons (strcat pid " | " line) skiplog))
-                  )
-                )
-              )
-            )
+;; the (trimmed, non-empty) lines of the void file, or nil if there is none
+(defun AS4:void-load (originfile / p f line out)
+  (setq out '() p (AS4:void-path originfile))
+  (if (findfile p)
+    (progn
+      (setq f (open p "r"))
+      (if f
+        (progn
+          (while (setq line (read-line f))
+            (setq line (AS4:ltrim (AS4:rtrim line)))
+            (if (> (strlen line) 0) (setq out (cons line out)))
           )
-          (progn
-            (princ (strcat "\nSkipped line (not enough columns): " line))
-            (setq skipcount (1+ skipcount))
-            (setq skiplog (cons (strcat "(not enough columns) | " line) skiplog))
-          )
+          (close f)
         )
       )
     )
   )
-  (close f)
+  (reverse out)
+)
 
-;; --- build polylines/polygons from the grouped points ---
-  (foreach grp groups
-    (setq runlist (AS4:split-runs (reverse (cdr grp))))
-    (setq runcount (length runlist))
-    (setq runidx 0)
-    (if (> runcount 1)
-      (setq splitlog (cons (cons (car grp) runcount) splitlog))
+;; lst without the first element equal to item
+(defun AS4:remove-first (item lst / out done x)
+  (setq out '() done nil)
+  (foreach x lst
+    (if (and (not done) (= x item))
+      (setq done T)
+      (setq out (cons x out))
     )
-    (foreach run runlist
-      (setq runidx (1+ runidx))
-      (setq sorted (vl-sort run '(lambda (a b) (< (nth 0 a) (nth 0 b)))))
+  )
+  (reverse out)
+)
+
+;; -----------------------------------------------------------------------
+;; unique geom_IDs. A geom_ID (feature + container letter + shape type,
+;; e.g. 0001A02) names exactly one line/polygon. When the same point_ID is
+;; measured again on purpose (a second line of the same feature, e.g. the
+;; wall tops A -> B -> A), the extra line gets the next free container
+;; letter instead: 0001A02, 0001B02, 0001C02. Postholes are not included -
+;; their letter is the diameter, several postholes share one geom_ID.
+;; -----------------------------------------------------------------------
+;; prints the first n strings of lst (each on its own line, indented)
+;; and then how many more there are - keeps long reports short
+(defun AS4:print-capped (lst n / c x)
+  (setq c 0)
+  (foreach x lst
+    (if (< c n) (princ (strcat "\n  " x)))
+    (setq c (1+ c)))
+  (if (> c n) (princ (strcat "\n  ... and " (itoa (- c n)) " more")))
+)
+
+;; the geom_ID without a pre-1.3.8 run suffix ("0001A02_2" -> "0001A02")
+(defun AS4:geom-id-base (g / pos)
+  (if (and g (setq pos (vl-string-search "_" g))) (substr g 1 pos) g)
+)
+
+;; the next container letter after gid's own one (wrapping round to A)
+;; that gives a geom_ID not in taken; nil if all 26 are taken
+(defun AS4:free-geom-id (gid taken / n pre st own i cand res)
+  (setq n (strlen gid) pre (substr gid 1 (- n 3)) st (substr gid (- n 1)))
+  (setq own (- (ascii (substr gid (- n 2) 1)) 65) i 1 res nil)
+  (while (and (not res) (<= i 25))
+    (setq cand (strcat pre (chr (+ 65 (rem (+ own i) 26))) st))
+    (if (not (member cand taken)) (setq res cand))
+    (setq i (1+ i))
+  )
+  res
+)
+
+;; true for a line/polygon shape type that takes part in unique naming
+(defun AS4:named-shptype-p (st)
+  (and st (not (member st '("61" "06"))))
+)
+
+;; hexadecimal handle -> number (creation order of entities); computed
+;; as a real, so long handles cannot overflow a 32-bit integer
+(defun AS4:handle-int (ent / h v i d)
+  (setq h (cdr (assoc 5 (entget ent))) v 0.0 i 1)
+  (if h
+    (while (<= i (strlen h))
+      (setq d (vl-string-search (strcase (substr h i 1)) "0123456789ABCDEF"))
+      (if d (setq v (+ (* v 16.0) d)))
+      (setq i (1+ i))
+    )
+  )
+  v
+)
+
+;; every line/polygon in the drawing that carries a geom_ID, oldest first:
+;; list of (entity geom_ID)
+(defun AS4:drawing-geom-items ( / ss i ent g out)
+  (setq out '() ss (ssget "X" (list (cons 0 "POLYLINE"))))
+  (if ss
+    (progn
+      (setq i 0)
+      (while (< i (sslength ss))
+        (setq ent (ssname ss i))
+        (if (and (= (cdr (assoc 0 (entget ent))) "POLYLINE")
+                 (setq g (AS4:xdata-get ent "geom_ID"))
+                 (AS4:named-shptype-p (AS4:xdata-get ent "shptype")))
+          (setq out (cons (list ent g (AS4:handle-int ent)) out))
+        )
+        (setq i (1+ i))
+      )
+    )
+  )
+  (mapcar '(lambda (x) (list (nth 0 x) (nth 1 x)))
+          (vl-sort out '(lambda (a b) (< (nth 2 a) (nth 2 b)))))
+)
+
+;; replaces (or adds) one KEY=value entry of an entity's AS4QGIS xdata
+(defun AS4:xdata-set (ent key val / ed xd new found pair pre)
+  (setq ed (entget ent '("AS4QGIS")) xd (assoc -3 ed) new '() found nil)
+  (setq pre (strcat key "="))
+  (if xd
+    (progn
+      (foreach pair (cdr (assoc "AS4QGIS" (cdr xd)))
+        (if (and (= (car pair) 1000) (= (substr (cdr pair) 1 (strlen pre)) pre))
+          (progn (setq new (cons (cons 1000 (strcat pre (vl-princ-to-string val))) new)) (setq found T))
+          (setq new (cons pair new))
+        )
+      )
+      (if (not found) (setq new (cons (cons 1000 (strcat pre (vl-princ-to-string val))) new)))
+      (entmod (subst (list -3 (cons "AS4QGIS" (reverse new))) xd ed))
+    )
+  )
+)
+
+;; makes every geom_ID in the drawing unique: the oldest line/polygon of a
+;; geom_ID keeps it, every later one gets the next free container letter;
+;; pre-1.3.8 suffixes ("0001A02_2") are removed first. Run by AS4TAGFROMLAYER
+;; and before every GeoJson export. Returns the number of changes.
+(defun AS4:fix-geom-ids ( / items taken seen it ent g base new log n)
+  (setq items (AS4:drawing-geom-items) taken '() seen '() log '() n 0)
+  (foreach it items
+    (setq base (AS4:geom-id-base (nth 1 it)))
+    (if (not (member base taken)) (setq taken (cons base taken)))
+  )
+  (foreach it items
+    (setq ent (nth 0 it) g (nth 1 it) base (AS4:geom-id-base g))
+    (cond
+      ((member base seen)
+        (setq new (AS4:free-geom-id base taken))
+        (if new
+          (progn
+            (AS4:xdata-set ent "geom_ID" new)
+            (setq taken (cons new taken) n (1+ n))
+            (setq log (cons (strcat g " -> " new) log))
+          )
+          (setq log (cons (strcat g " - no free letter left, unchanged") log))
+        )
+      )
+      ((/= g base)
+        (AS4:xdata-set ent "geom_ID" base)
+        (setq n (1+ n))
+        (setq log (cons (strcat g " -> " base) log))
+      )
+    )
+    (setq seen (cons base seen))
+  )
+  (if log
+    (progn
+      (princ (strcat "\n--- " (itoa n) " geom_ID(s) renamed so that every line/polygon has its own, e.g.: ---"))
+      (AS4:print-capped (reverse log) 5)
+    )
+  )
+  n
+)
+
+;; -----------------------------------------------------------------------
+;; builds ONE line/polygon - one "run" of measured points (see
+;; AS4:split-runs) - as a 3D POLYLINE with its Xdata. Kept separate from
+;; AS4:run-import so every caller builds exactly
+;; the same geometry from the same points.
+;;   run      list of point entries (seq x y z code layer idnum idstring
+;;            idcode codeid feature container shptype)
+;;   geomid   its (unique) geom_ID
+;; maxH/minH are those of the whole feature from the per-ID table
+;; *AS4:ELEV* (as in AS4QGIS), the run's own Z range only if the feature
+;; is missing from that table. A polygon needs 3 points: with 2 it is
+;; drawn as an open line. A single point draws nothing (its vertex marker
+;; stays) - returns nil then, the POLYLINE entity name otherwise.
+;; -----------------------------------------------------------------------
+(defun AS4:build-run (run geomid originfile / sorted firstpt gshptype
+                        glayer gcat closed flags style elev maxh minh zvals header p)
+  (setq sorted (vl-sort run '(lambda (a b) (< (nth 0 a) (nth 0 b)))))
+  (if (< (length sorted) 2)
+    nil
+    (progn
       (setq firstpt (car sorted))
-      (setq gfeature   (nth 10 firstpt)
-            gcontainer (nth 11 firstpt)
-            gshptype   (nth 12 firstpt)
-            glayer     (nth 5 firstpt))
+      (setq gshptype (nth 12 firstpt)
+            glayer   (nth 5 firstpt))
       (setq gcat (AS4:category gshptype))
-      (setq closed (or (= gcat "polygon") (= gshptype "33")))
+      (setq closed (and (or (= gcat "polygon") (= gshptype "33")) (>= (length sorted) 3)))
       (setq flags (if closed 9 8))
       (setq style (AS4:line-style gshptype))
 
       ;; trench boundary lines/polygons (92/93) always go to a dedicated
-      ;; "as4_trench_<code>" layer, independent of AS4SETLAYER
+      ;; "as4_trench_<code>" layer, independent of AS4SETTINGS' Layerstructure step
       (if (member gshptype '("92" "93"))
         (setq glayer (AS4:ensure-layer (strcat "as4_trench_" (nth 4 firstpt))))
       )
 
-      (setq zvals (mapcar '(lambda (p) (nth 3 p)) sorted))
-      (setq maxh (apply 'max zvals))
-      (setq minh (apply 'min zvals))
+      (setq elev (AS4:get-elev (nth 6 firstpt)))
+      (setq maxh (car elev) minh (cadr elev))
+      (if (not maxh)
+        (progn
+          (setq zvals (mapcar '(lambda (p) (nth 3 p)) sorted))
+          (setq maxh (apply 'max zvals))
+          (setq minh (apply 'min zvals))
+        )
+      )
 
       (setq header (entmakex (append (list
         '(0 . "POLYLINE")
@@ -1986,9 +2129,7 @@
           (cons "ID" (nth 6 firstpt)) (cons "IDstring" (nth 7 firstpt))
           (cons "shptype" gshptype) (cons "shptype_n" (AS4:shptype-name gshptype))
           (cons "code" (nth 4 firstpt))
-          (cons "geom_ID" (if (> runcount 1)
-                             (strcat gfeature gcontainer gshptype "_" (itoa runidx))
-                             (strcat gfeature gcontainer gshptype)))
+          (cons "geom_ID" geomid)
           (cons "ID_code" (nth 8 firstpt)) (cons "code_ID" (nth 9 firstpt))
           (cons "maxH" maxh) (cons "minH" minh)
           (cons "originfile" originfile)))
@@ -2002,25 +2143,439 @@
           '(70 . 32)))
       )
       (entmake (list '(0 . "SEQEND") (cons 8 glayer)))
-
-      (setq *AS4:COUNTS* (AS4:bump-assoc gshptype *AS4:COUNTS*))
+      header
     )
   )
+)
 
-  ;; --- command-line report for skipped lines and split shpcontainers ---
-  (if (> skipcount 0)
-    (progn
-      (princ (strcat "\n--- " (itoa skipcount) " skipped line(s) (invalid point_ID/structure) ---"))
-      (foreach s (reverse skiplog) (princ (strcat "\n" s)))
-    )
+(defun AS4:run-import (srcpath / originfile f line parts pid xv yv zv code parsed
+                        feature container shptype seq idnum idstring idcode codeid
+                        cat layername pt ent groups key grp gdata
+                        vname radius skipcount skiplog pblk stationcount
+                        runlist run symlayer s c e st
+                        voids recs rec voidcount onepoint elev
+                        pat pats std odd taken plan gid renamelog nofree it)
+
+  (AS4:define-all-symbols)
+
+  (setq groups '())
+  (setq skipcount 0)
+  (setq stationcount 0)
+  (setq voidcount 0)
+  (setq onepoint 0)
+  (setq skiplog '())
+  (setq renamelog '())
+  (setq nofree '())
+  (setq pats '())
+  (setq *AS4:LABELED-LAYERS* '())
+  (setq *AS4:COUNTS* '())
+  (setq *AS4:ELEV* '())
+
+;; originfile = the file the points come from: normally the file read
+  ;; here. AS4RAW.lsp (1.1.0 and later, a separate file) imports through
+  ;; a temporary point list and sets *AS4:ORIGINNAME* to the survey file
+  ;; it converted - originfile then names that file, and the void file
+  ;; is looked for next to it
+  (setq originfile (if *AS4:ORIGINNAME* *AS4:ORIGINNAME* srcpath))
+  (setq f (open srcpath "r"))
+  (if (not f)
+    (progn (princ "\nCould not open file.") (princ) (exit))
   )
-  (if splitlog
-    (progn
-      (princ (strcat "\n--- " (itoa (length splitlog)) " shpcontainer(s) split into separate objects ---"))
-      (foreach sc (reverse splitlog)
-        (princ (strcat "\n" (car sc) ": " (itoa (cdr sc)) " distinct lines/polygons"))
+
+  ;; --- pass 1: read every usable line, leave out the ones listed in the
+  ;; void file, collect the elevation range of every feature (ID) over ALL
+  ;; its measurements (lines, polygons and postholes carry the maxH/minH of
+  ;; their whole feature, as in AS4QGIS), and count how many digits the
+  ;; feature and sequence numbers have - IDs that differ from the file's
+  ;; usual pattern are reported (likely typing errors, never left out) ---
+  (setq voids (AS4:void-load originfile))
+  (setq recs '())
+  (while (setq line (read-line f))
+    (setq line (AS4:rtrim line))
+    (if (> (strlen line) 0)
+      (if (member (AS4:ltrim line) voids)
+        (progn
+          (setq voids (AS4:remove-first (AS4:ltrim line) voids))
+          (setq voidcount (1+ voidcount))
+        )
+        (progn
+          (setq parts (AS4:split-auto line))
+          ;; a 4-column line (no code field) is accepted - its code is
+          ;; empty, which AS4:norm-code turns into "---"
+          (if (= (length parts) 4) (setq parts (append parts (list ""))))
+          (if (>= (length parts) 5)
+            (progn
+              (setq pid  (AS4:rtrim (nth 0 parts))
+                    xv   (AS4:safe-atof (nth 1 parts))
+                    yv   (AS4:safe-atof (nth 2 parts))
+                    zv   (AS4:safe-atof (nth 3 parts))
+                    code (AS4:norm-code (nth 4 parts)))
+              ;; the parse result is kept with the line, so pass 2 does
+              ;; not parse every ID a second time
+              (setq pat nil parsed nil st (AS4:station-id-p pid))
+              (if (not st)
+                (progn
+                  (setq parsed (AS4:parse-id pid))
+                  (if (and parsed (AS4:category (nth 2 parsed)))
+                    (progn
+                      (AS4:bump-elev (atoi (nth 0 parsed)) zv)
+                      (setq pat (strcat (itoa (nth 4 parsed)) "+" (itoa (nth 5 parsed))))
+                      (setq e (assoc pat pats))
+                      (setq pats (if e (subst (cons pat (1+ (cdr e))) e pats) (cons (cons pat 1) pats)))
+                    )
+                  )
+                )
+              )
+              (setq recs (cons (list pid xv yv zv code line pat st parsed) recs))
+            )
+            (progn
+              (setq skipcount (1+ skipcount))
+              (setq skiplog (cons (strcat (substr line 1 20) " (too few columns)") skiplog))
+            )
+          )
+        )
       )
     )
+  )
+  (close f)
+  (setq recs (reverse recs))
+
+  ;; the file's usual ID pattern = the most frequent one
+  (setq std nil)
+  (foreach e pats (if (or (not std) (> (cdr e) (cdr std))) (setq std e)))
+  ;; the other patterns: (pattern count first-three-IDs), in file order
+  (setq odd '())
+  (if std
+    (foreach rec recs
+      (if (and (nth 6 rec) (/= (nth 6 rec) (car std)))
+        (progn
+          (setq e (assoc (nth 6 rec) odd))
+          (setq odd
+            (if e
+              (subst (list (car e) (1+ (cadr e))
+                           (if (< (length (caddr e)) 3) (append (caddr e) (list (nth 0 rec))) (caddr e)))
+                     e odd)
+              (append odd (list (list (nth 6 rec) 1 (list (nth 0 rec)))))))
+        )
+      )
+    )
+  )
+
+  ;; --- pass 2: draw every measurement, in file order ---
+  (foreach rec recs
+    (setq pid  (nth 0 rec)
+          xv   (nth 1 rec)
+          yv   (nth 2 rec)
+          zv   (nth 3 rec)
+          code (nth 4 rec)
+          line (nth 5 rec))
+    (setq pt (list xv yv zv))
+
+    (cond
+      ;; --- station point: numeric ID with '.', '-' or '_' ---
+      ((nth 7 rec)
+        (AS4:ensure-layer "as4_station")
+        (AS4:ensure-layer "as4_txt_station")
+        (setq ent (AS4:insert-symbol-labeled "AS4_Station" pt "as4_station" "as4_txt_station"
+                    pid (car *AS4:TEXTCOLOR-STATION*) (cdr *AS4:TEXTCOLOR-STATION*) *AS4:TEXTSIZE-STATION* pid
+                    (list (cons "TYPE" "station") (cons "SHPTYPE_N" "station_setup")
+                          (cons "CODE" code) (cons "ORIGINFILE" originfile))))
+        (AS4:add-xdata ent (list
+          (cons "point_ID" pid) (cons "type" "station")
+          (cons "shptype_n" "station_setup")
+          (cons "code" code) (cons "originfile" originfile)))
+        (setq stationcount (1+ stationcount))
+        (setq *AS4:COUNTS* (AS4:bump-assoc "station" *AS4:COUNTS*))
+      )
+
+      ;; --- regular ArchSurv point_ID ---
+      (T
+        (setq parsed (nth 8 rec))
+        (if parsed
+          (progn
+            ;; feature = the normalized feature number (at least 4 digits)
+            (setq feature   (nth 0 parsed)
+                  container (nth 1 parsed)
+                  shptype   (nth 2 parsed)
+                  seq       (nth 3 parsed))
+            (setq idnum    (atoi feature)
+                  idstring feature
+                  idcode   (strcat feature "_" code)
+                  codeid   (strcat code "_" feature))
+            (setq cat (AS4:category shptype))
+            (if cat
+              (setq layername (AS4:ensure-layer
+                (AS4:layer-value idnum idstring idcode codeid code)))
+            )
+
+            (cond
+              ;; --- standalone point (pointdata) ---
+              ((= cat "point")
+                (cond
+                  ((= shptype "91")
+                    (setq symlayer (AS4:point-layer *AS4:MODE-FIXED* layername (AS4:clean-id idnum idstring) "fixed_" "_fixed" "as4_fixed-points" "fixed" seq))
+                    (AS4:ensure-layer "as4_txt_fixed-points")
+                    (setq ent (AS4:insert-symbol-labeled "AS4_Fixed" pt symlayer "as4_txt_fixed-points"
+                                (strcat "fix_" (itoa seq)) (car *AS4:TEXTCOLOR-FIXED*) (cdr *AS4:TEXTCOLOR-FIXED*) *AS4:TEXTSIZE-FIXED* pid
+                                (list (cons "ID" idnum) (cons "IDSTRING" idstring) (cons "CODE" code)
+                                      (cons "SHPTYPE" shptype) (cons "SHPTYPE_N" (AS4:shptype-n shptype))
+                                      (cons "POINT_PROP" container) (cons "CONTIN_NR" seq)
+                                      (cons "ID_CODE" idcode) (cons "CODE_ID" codeid) (cons "ORIGINFILE" originfile))))
+                  )
+                  ((= shptype "51")
+                    (setq symlayer (AS4:point-layer *AS4:MODE-SAMPLES* layername (AS4:clean-id idnum idstring) "samples_" "_sample" "as4_samples" "sample" seq))
+                    (AS4:ensure-layer "as4_txt_samples")
+                    (setq ent (AS4:insert-symbol-labeled "AS4_Sample" pt symlayer "as4_txt_samples"
+                                (strcat "sample_" (itoa seq)) (car *AS4:TEXTCOLOR-SAMPLE*) (cdr *AS4:TEXTCOLOR-SAMPLE*) *AS4:TEXTSIZE-SAMPLE* pid
+                                (list (cons "ID" idnum) (cons "IDSTRING" idstring) (cons "CODE" code)
+                                      (cons "SHPTYPE" shptype) (cons "SHPTYPE_N" (AS4:shptype-n shptype))
+                                      (cons "POINT_PROP" container) (cons "CONTIN_NR" seq)
+                                      (cons "ID_CODE" idcode) (cons "CODE_ID" codeid) (cons "ORIGINFILE" originfile)
+                                      (cons "F_MA_S_ME" (AS4:material-method shptype container)))))
+                  )
+                  ((= shptype "71")
+                    (setq symlayer (AS4:point-layer *AS4:MODE-FINDS* layername (AS4:clean-id idnum idstring) "finds_" "_find" "as4_finds" "find" seq))
+                    (AS4:ensure-layer "as4_txt_finds")
+                    (setq ent (AS4:insert-symbol-labeled "AS4_Find" pt symlayer "as4_txt_finds"
+                                (strcat "find_" (itoa seq)) (car *AS4:TEXTCOLOR-FIND*) (cdr *AS4:TEXTCOLOR-FIND*) *AS4:TEXTSIZE-FIND* pid
+                                (list (cons "ID" idnum) (cons "IDSTRING" idstring) (cons "CODE" code)
+                                      (cons "SHPTYPE" shptype) (cons "SHPTYPE_N" (AS4:shptype-n shptype))
+                                      (cons "POINT_PROP" container) (cons "CONTIN_NR" seq)
+                                      (cons "ID_CODE" idcode) (cons "CODE_ID" codeid) (cons "ORIGINFILE" originfile)
+                                      (cons "F_MA_S_ME" (AS4:material-method shptype container)))))
+                  )
+                  ((= shptype "01")
+                    (setq symlayer (AS4:point-layer *AS4:MODE-HEIGHTS* layername (AS4:clean-id idnum idstring) "heights_" "_heights" "as4_heights" "height" seq))
+                    (AS4:ensure-layer "as4_txt_heights")
+                    (setq ent (AS4:insert-symbol-labeled-centered "AS4_Height" pt symlayer "as4_txt_heights"
+                                (rtos zv 2 2) (car *AS4:TEXTCOLOR-HEIGHT*) (cdr *AS4:TEXTCOLOR-HEIGHT*) *AS4:TEXTSIZE-HEIGHT* 0.05 pid
+                                (list (cons "ID" idnum) (cons "IDSTRING" idstring) (cons "CODE" code)
+                                      (cons "SHPTYPE" shptype) (cons "SHPTYPE_N" (AS4:shptype-n shptype))
+                                      (cons "POINT_PROP" container) (cons "CONTIN_NR" seq)
+                                      (cons "ID_CODE" idcode) (cons "CODE_ID" codeid) (cons "ORIGINFILE" originfile))))
+                  )
+                  ((= shptype "81")
+                    (setq symlayer (AS4:point-layer *AS4:MODE-MARKERS* layername (AS4:clean-id idnum idstring) "3d-markers_" "_3D-marker" "as4_3d-markers" "3d-marker" seq))
+                    (AS4:ensure-layer "as4_txt_3d-markers")
+                    (setq ent (AS4:insert-symbol-labeled "AS4_Marker3D" pt symlayer "as4_txt_3d-markers"
+                                (strcat (itoa idnum) "_" (itoa seq)) (car *AS4:TEXTCOLOR-MARKER3D*) (cdr *AS4:TEXTCOLOR-MARKER3D*) *AS4:TEXTSIZE-MARKER3D* pid
+                                (list (cons "ID" idnum) (cons "IDSTRING" idstring) (cons "CODE" code)
+                                      (cons "SHPTYPE" shptype) (cons "SHPTYPE_N" (AS4:shptype-n shptype))
+                                      (cons "POINT_PROP" container) (cons "CONTIN_NR" seq)
+                                      (cons "ID_CODE" idcode) (cons "CODE_ID" codeid) (cons "ORIGINFILE" originfile))))
+                  )
+                  (t
+                    (setq ent (entmakex (list '(0 . "POINT") (cons 8 layername) (cons 10 pt))))
+                    (AS4:label-layer-once layername idnum pt)
+                  )
+                )
+                (AS4:add-xdata ent (append (list
+                  (cons "ID" idnum) (cons "IDstring" idstring)
+                  (cons "code" code) (cons "shptype" shptype)
+                  (cons "shptype_n" (AS4:shptype-n shptype))
+                  (cons "point_prop" container) (cons "contin-nr" seq)
+                  (cons "point_ID" pid) (cons "ID_code" idcode)
+                  (cons "code_ID" codeid) (cons "originfile" originfile))
+                  (if (or (= shptype "51") (= shptype "71"))
+                    (list (cons "f_ma/s_me" (AS4:material-method shptype container)))
+                    nil
+                  )
+                ))
+                (setq *AS4:COUNTS* (AS4:bump-assoc shptype *AS4:COUNTS*))
+              )
+
+              ;; --- posthole: synthetic 32-vertex circle plus a height
+              ;; symbol on the measured centre (as in AS4QGIS pointdata).
+              ;; Its geom_ID is not unique: the letter is the diameter, and
+              ;; several postholes of one diameter share it. ---
+              ((= cat "posthole")
+                (setq radius (AS4:posthole-radius container))
+                (setq elev (AS4:get-elev idnum))
+                (AS4:make-posthole xv yv zv radius layername shptype (list
+                  (cons "ID" idnum) (cons "IDstring" idstring)
+                  (cons "code" code) (cons "shptype" shptype)
+                  (cons "shptype_n" (AS4:shptype-name shptype))
+                  (cons "point_prop" container) (cons "contin-nr" seq)
+                  (cons "point_ID" pid) (cons "geom_ID" (strcat feature container shptype))
+                  (cons "ID_code" idcode) (cons "code_ID" codeid)
+                  ;; maxH/minH of the whole feature, like every other
+                  ;; line/polygon
+                  (cons "maxH" (if (car elev) (car elev) zv))
+                  (cons "minH" (if (cadr elev) (cadr elev) zv))
+                  (cons "diameter_cm" (* 200.0 radius))
+                  (cons "originfile" originfile)))
+                (setq symlayer (AS4:point-layer *AS4:MODE-HEIGHTS* layername (AS4:clean-id idnum idstring) "heights_" "_heights" "as4_heights" "height" seq))
+                (AS4:ensure-layer "as4_txt_heights")
+                (setq ent (AS4:insert-symbol-labeled-centered "AS4_Height" pt symlayer "as4_txt_heights"
+                            (rtos zv 2 2) (car *AS4:TEXTCOLOR-HEIGHT*) (cdr *AS4:TEXTCOLOR-HEIGHT*) *AS4:TEXTSIZE-HEIGHT* 0.05 pid
+                            (list (cons "ID" idnum) (cons "IDSTRING" idstring) (cons "CODE" code)
+                                  (cons "SHPTYPE" shptype) (cons "SHPTYPE_N" (AS4:shptype-n shptype))
+                                  (cons "POINT_PROP" container) (cons "CONTIN_NR" seq)
+                                  (cons "ID_CODE" idcode) (cons "CODE_ID" codeid) (cons "ORIGINFILE" originfile))))
+                (AS4:add-xdata ent (list
+                  (cons "ID" idnum) (cons "IDstring" idstring)
+                  (cons "code" code) (cons "shptype" shptype)
+                  (cons "shptype_n" (AS4:shptype-n shptype))
+                  (cons "point_prop" container) (cons "contin-nr" seq)
+                  (cons "point_ID" pid) (cons "ID_code" idcode)
+                  (cons "code_ID" codeid) (cons "originfile" originfile)))
+                (AS4:label-layer-once layername idnum pt)
+                (setq *AS4:COUNTS* (AS4:bump-assoc shptype *AS4:COUNTS*))
+              )
+
+              ;; --- vertex of a polyline/polygon (incl. section nail 00) ---
+              ((or (= cat "polyline") (= cat "polygon"))
+                (setq vname (AS4:ensure-layer "as4_vertices"))
+                (setq ent (AS4:insert-vertex pt vname pid))
+                (AS4:add-xdata ent (list
+                  (cons "ID" idnum) (cons "IDstring" idstring)
+                  (cons "code" code) (cons "shptype" shptype)
+                  (cons "shptype_n" (AS4:shptype-name shptype))
+                  (cons "point_prop" container) (cons "contin-nr" seq)
+                  (cons "point_ID" pid)))
+
+                (if (= shptype "00")
+                  (progn
+                    (setq symlayer (AS4:point-layer *AS4:MODE-SECTIONS* layername (AS4:clean-id idnum idstring) "sections_" "_section" "as4_section-nails" "section" seq))
+                    (AS4:ensure-layer "as4_txt_section-nails")
+                    (setq pblk (AS4:insert-symbol-labeled "AS4_SectionNail" pt symlayer "as4_txt_section-nails"
+                                 (strcat "sec_" (itoa idnum) "_" (itoa seq)) (car *AS4:TEXTCOLOR-SECTION*) (cdr *AS4:TEXTCOLOR-SECTION*) *AS4:TEXTSIZE-SECTION* pid
+                                 (list (cons "ID" idnum) (cons "IDSTRING" idstring) (cons "CODE" code)
+                                       (cons "SHPTYPE" shptype) (cons "SHPTYPE_N" (AS4:shptype-n shptype))
+                                       (cons "POINT_PROP" container) (cons "CONTIN_NR" seq)
+                                       (cons "ID_CODE" idcode) (cons "CODE_ID" codeid) (cons "ORIGINFILE" originfile))))
+                    (AS4:add-xdata pblk (list
+                      (cons "ID" idnum) (cons "IDstring" idstring)
+                      (cons "code" code) (cons "shptype" shptype) (cons "shptype_n" (AS4:shptype-n shptype))
+                      (cons "point_prop" container) (cons "contin-nr" seq)
+                      (cons "ID_code" idcode) (cons "code_ID" codeid) (cons "originfile" originfile)
+                      (cons "point_ID" pid)))
+                  )
+                  (AS4:label-layer-once layername idnum pt)
+                )
+
+                (setq key (strcat feature container shptype))
+                (setq grp (assoc key groups))
+                (setq gdata (list seq xv yv zv code layername idnum idstring idcode codeid feature container shptype))
+                (if grp
+                  (setq groups (subst
+                    (cons key (cons gdata (cdr grp))) grp groups))
+                  (setq groups (cons (cons key (list gdata)) groups))
+                )
+              )
+
+              ;; --- unrecognized shape type: structurally valid point_ID
+              ;; but the 2-digit shape type code is not part of the known
+              ;; AS4QGIS spectrum ---
+              (t
+                (setq skipcount (1+ skipcount))
+                (setq skiplog (cons (strcat pid " (shape type " shptype ")") skiplog))
+              )
+            )
+          )
+          (progn
+            (setq skipcount (1+ skipcount))
+            (setq skiplog (cons pid skiplog))
+          )
+        )
+      )
+    )
+  )
+
+  ;; --- build polylines/polygons from the grouped points. Every
+  ;; shpcontainer is split into runs (a repeated or reset sequence number
+  ;; starts a new, separate line). Names: geom_IDs already used in the
+  ;; drawing (earlier imports) count as taken; then the FIRST run of every
+  ;; shpcontainer keeps its own name if it is free; only after that every
+  ;; further run gets the next free container letter, in file order - so a
+  ;; letter measured further down in the file is never taken away from it.
+  ;; Runs with a single point draw nothing and claim no name. ---
+  (setq groups (reverse groups)) ;; file order of first appearance
+  (setq taken (mapcar '(lambda (x) (AS4:geom-id-base (cadr x))) (AS4:drawing-geom-items)))
+  (setq plan '())
+  (foreach grp groups
+    (setq runlist (AS4:split-runs (reverse (cdr grp))))
+    (setq key (car grp))
+    (foreach run runlist
+      (cond
+        ((< (length run) 2)
+          (setq plan (cons (list run "") plan)))
+        ((and (eq run (car runlist)) (not (member key taken)))
+          (setq taken (cons key taken))
+          (setq plan (cons (list run key) plan)))
+        (T (setq plan (cons (list run nil key) plan)))
+      )
+    )
+  )
+  (foreach it (reverse plan)
+    (setq run (nth 0 it) gid (nth 1 it))
+    (if (not gid)
+      (progn
+        (setq gid (AS4:free-geom-id (nth 2 it) taken))
+        (if gid
+          (progn
+            (setq taken (cons gid taken))
+            (setq renamelog (cons (strcat (nth 2 it) " -> " gid " (line starting at no. " (itoa (car (car run))) ")") renamelog)))
+          (progn
+            (setq gid (nth 2 it))
+            (setq nofree (cons gid nofree))))
+      )
+    )
+    (if (AS4:build-run run gid originfile)
+      (setq *AS4:COUNTS* (AS4:bump-assoc (nth 12 (car run)) *AS4:COUNTS*))
+      (setq onepoint (1+ onepoint))
+    )
+  )
+
+  ;; --- command-line report ---
+  (if (> voidcount 0)
+    (princ (strcat "\n" (itoa voidcount) " line(s) left out as discarded (listed in " (AS4:void-path originfile) ")."))
+  )
+  (if (> skipcount 0)
+    (progn
+      ;; one entry per distinct ID with its count, on one line - the same
+      ;; tie point measured 16 times must not hide the typing errors
+      (setq s '())
+      (foreach e (reverse skiplog)
+        (setq c (assoc e s))
+        (setq s (if c (subst (cons e (1+ (cdr c))) c s) (cons (cons e 1) s))))
+      (setq s (mapcar '(lambda (x) (if (> (cdr x) 1) (strcat (car x) " " (itoa (cdr x)) "x") (car x))) (reverse s)))
+      (princ (strcat "\n--- " (itoa skipcount) " skipped line(s) - not a valid point_ID, unknown shape type or too few columns: ---\n"
+                     (AS4:join-strings (AS4:tbl-firstn s 30) ", ")
+                     (if (> (length s) 30) (strcat " ... and " (itoa (- (length s) 30)) " more") "")))
+    )
+  )
+  ;; one line per other length pattern, not per ID - a whole day of
+  ;; features above 10000 must not flood the command line
+  (if odd
+    (progn
+      (princ (strcat "\n--- point_ID length: most IDs in this file have " (car std)
+                     " digits (feature + sequence number). Also found (imported - check for typing errors): ---"))
+      (foreach e odd
+        (princ (strcat "\n" (car e) " digits: " (itoa (cadr e)) " point(s), e.g. "
+                       (AS4:join-strings (caddr e) ", ") (if (> (cadr e) 3) " ..." "")))
+      )
+    )
+  )
+  ;; summarized: a second import of a whole day would otherwise list
+  ;; hundreds of lines
+  (if renamelog
+    (progn
+      (princ (strcat "\n--- " (itoa (length renamelog))
+                     " further line(s)/polygon(s) got the next free container letter (same point_ID measured again, or name already in the drawing), e.g.: ---"))
+      (AS4:print-capped (reverse renamelog) 5)
+    )
+  )
+  (if nofree
+    (progn
+      (setq nofree (reverse nofree) c (length nofree))
+      (princ (strcat "\nNo free container letter left for " (itoa c) " line(s)/polygon(s) - these geom_IDs occur twice: "
+                     (AS4:join-strings (AS4:tbl-firstn nofree 10) ", ")
+                     (if (> c 10) (strcat " ... and " (itoa (- c 10)) " more") "")))
+    )
+  )
+  (if (> onepoint 0)
+    (princ (strcat "\n" (itoa onepoint) " line(s)/polygon(s) with a single point only - not drawn (the vertex marker is kept)."))
   )
   (if (> stationcount 0)
     (princ (strcat "\n" (itoa stationcount) " station point(s) detected and placed."))
@@ -2037,11 +2592,11 @@
   (princ (strcat "\nAS4IMPORT complete. Layer field: " *AS4:LAYERFIELD*))
   (princ)
 )
-
 ;; -----------------------------------------------------------------------
 ;; AS4IMPORT: prompt for a file and import it
 ;; -----------------------------------------------------------------------
 (defun c:AS4IMPORT ( / originfile)
+  (setq *AS4:ORIGINNAME* nil)
   ;; getfiled has no concept of a true multi-entry "Files of type"
   ;; dropdown (distinct named filters like "All Files"/"CSV Files"/...) -
   ;; confirmed across multiple official Autodesk documentation versions
@@ -2062,7 +2617,7 @@
 )
 
 ;; =========================================================================
-;; AS4XPORTPOINTDATACSV: writes every point symbol in the drawing out as a
+;; AS4XPORT Csv: writes every point symbol in the drawing out as a
 ;; CSV file, reading its actual block attribute VALUES (so any manual
 ;; correction made in the Properties palette after import is respected,
 ;; rather than recomputing everything fresh from point_ID). x/y/z come
@@ -2170,7 +2725,7 @@
 
 ;; internal - AS4XPORT's "Csv" step
 (defun AS4:xport-csv ( / base ss i ent attrs ox oy oz idstr pid shptype elev mx mn
-                        fout rows rowdata fmt fkw)
+                        fout rows rowdata fmt fkw p lid)
   (initget "Raw Schema")
   (setq fkw (getkword (strcat
     "\nOutput format - Raw: point_ID,x,y,z,code (re-importable with AS4IMPORT)  Schema: full AS4QGIS attribute set"
@@ -2199,12 +2754,15 @@
           ;; name (DXF group -3), so this is checked per entity instead.
           ;; AS4_Vertex block references (line/polygon vertex markers) are
           ;; skipped - only point-data symbols belong in this export.
+          ;; Lines/polygons are not exported here, but their vertices do
+          ;; count for maxH/minH: those are the range of the whole feature
+          ;; (ID) over all its measurements, as in AS4QGIS.
           (setq i 0)
           (while (< i (sslength ss))
             (setq ent (ssname ss i))
-            (if (and (= (cdr (assoc 0 (entget ent))) "INSERT")
-                     (/= (cdr (assoc 2 (entget ent))) "AS4_Vertex"))
-              (progn
+            (cond
+              ((and (= (cdr (assoc 0 (entget ent))) "INSERT")
+                    (/= (cdr (assoc 2 (entget ent))) "AS4_Vertex"))
                 (setq attrs (AS4:get-attributes ent))
                 (setq pid (AS4:attr-get attrs "POINT_ID"))
                 (if (> (strlen pid) 0)
@@ -2217,6 +2775,10 @@
                     (setq rows (cons (list attrs ox oy oz) rows))
                   )
                 )
+              )
+              ((and (= (cdr (assoc 0 (entget ent))) "POLYLINE")
+                    (setq lid (AS4:xdata-get ent "ID")))
+                (foreach p (AS4:polyline-points ent) (AS4:bump-elev (atoi lid) (caddr p)))
               )
             )
             (setq i (1+ i))
@@ -2934,16 +3496,16 @@
 )
 
 ;; =========================================================================
-;; AS4XPORTGISGEOJSON: writes a combined GeoJSON FeatureCollection - point
+;; AS4XPORT GeoJson: writes a combined GeoJSON FeatureCollection - point
 ;; symbols AS Point features, lines/polygons/postholes as LineString/
 ;; Polygon features - in one file, geometry and attributes together, so
 ;; it can be opened directly in QGIS with no DXF export and no manual
 ;; attribute join required.
 ;;
-;; Reuses the same robustness patterns as AS4XPORTPOINTDATACSV: entities are
+;; Reuses the same robustness patterns as AS4XPORT Csv: entities are
 ;; found by scanning the selection/drawing and checking for their own
 ;; POINT_ID attribute or being a POLYLINE (not via an Xdata ssget filter,
-;; which is not reliable on every AutoCAD build - see AS4XPORTPOINTDATACSV);
+;; which is not reliable on every AutoCAD build - see AS4XPORT Csv);
 ;; AS4_Vertex and AS4_GridCross block references are excluded, since they
 ;; are markers, not point-data symbols.
 ;; =========================================================================
@@ -3013,7 +3575,7 @@
 ;; internal - AS4XPORT's "GeoJson" step
 (defun AS4:xport-geojson ( / ss i ent etype attrs pid ox oy oz idstr base fout
                     rows rowdata kind mx mn shptype pts ring
-                    geomjson props first cnt epsg mirror ispoly mirrorjson)
+                    geomjson props first cnt epsg mirror ispoly mirrorjson p)
   (princ "\nSelect objects to export (press Enter with nothing selected to export the whole drawing instead): ")
   (setq ss (ssget))
   (if (not ss) (setq ss (ssget "X")))
@@ -3066,8 +3628,10 @@
               ;; step just above) are exported - anything still untagged
               ;; at this point has no ID to attach meaningful attributes
               ;; to and would only produce a null-filled feature
-              ((and (= etype "POLYLINE") (AS4:xdata-get ent "ID"))
+              ((and (= etype "POLYLINE") (setq idstr (AS4:xdata-get ent "ID")))
                 (setq rows (cons (list "line" ent nil) rows))
+                ;; line/polygon vertices count for the feature's maxH/minH too
+                (foreach p (AS4:polyline-points ent) (AS4:bump-elev (atoi idstr) (caddr p)))
               )
             )
             (setq i (1+ i))
@@ -3166,18 +3730,26 @@
                       )
                       (setq geomjson (strcat "{\"type\":\"LineString\",\"coordinates\":" (AS4:json-coord-list pts) "}"))
                     )
+                    ;; maxH/minH of the whole feature (ID) over everything
+                    ;; exported, as in AS4QGIS - the value stored on the
+                    ;; object itself only if the feature has no entry
+                    (setq idstr (AS4:xdata-get ent "ID"))
+                    (setq mx (car (AS4:get-elev (atoi idstr))) mn (cadr (AS4:get-elev (atoi idstr))))
+                    (if (not mx) (setq mx (AS4:atof-or-nil (AS4:xdata-get ent "maxH"))))
+                    (if (not mn) (setq mn (AS4:atof-or-nil (AS4:xdata-get ent "minH"))))
                     (setq props (AS4:json-props (list
-                      (cons "ID" (AS4:json-rawnum (AS4:xdata-get ent "ID")))
+                      (cons "ID" (AS4:json-rawnum idstr))
                       (cons "code" (AS4:json-str (AS4:xdata-get ent "code")))
                       (cons "shptype" (AS4:json-str shptype))
-                      (cons "maxH" (AS4:json-rawnum (AS4:xdata-get ent "maxH")))
-                      (cons "minH" (AS4:json-rawnum (AS4:xdata-get ent "minH")))
-                      (cons "maxHtemp" (AS4:json-str (AS4:pseudo-date (AS4:atof-or-nil (AS4:xdata-get ent "maxH")))))
-                      (cons "minHtemp" (AS4:json-str (AS4:pseudo-date (AS4:atof-or-nil (AS4:xdata-get ent "minH")))))
+                      (cons "maxH" (if mx (rtos mx 2 3) "null"))
+                      (cons "minH" (if mn (rtos mn 2 3) "null"))
+                      (cons "maxHtemp" (AS4:json-str (AS4:pseudo-date mx)))
+                      (cons "minHtemp" (AS4:json-str (AS4:pseudo-date mn)))
                       (cons "originfile" (AS4:json-str (AS4:xdata-get ent "originfile")))
                       (cons "IDstring" (AS4:json-str (AS4:xdata-get ent "IDstring")))
                       (cons "ID_code" (AS4:json-str (AS4:xdata-get ent "ID_code")))
                       (cons "code_ID" (AS4:json-str (AS4:xdata-get ent "code_ID")))
+                      (cons "geom_ID" (AS4:json-str (AS4:geom-id-base (AS4:xdata-get ent "geom_ID"))))
                     )))
                     ;; the mirrored polyline copy, same properties - a
                     ;; CLOSED LineString using the same ring the Polygon
@@ -3249,11 +3821,15 @@
 ;; parses a layer name into (idnum . code), or nil if it can't be parsed.
 ;; Accepts a plain number ("193"), or two parts split by a single "_"
 ;; where exactly one part is a plain number and the other is the code -
-;; in either order ("193_VF" or "VF_193") - matching any of AS4SETLAYER's
+;; in either order ("193_VF" or "VF_193") - matching any of AS4SETTINGS' Layerstructure step's
 ;; IDnum/IDstr/IDnumCode/IDstrCode/CodeIDnum/CodeIDstr field conventions,
 ;; without needing to know which one was used.
-(defun AS4:parse-layer-id (lname / parts p1 p2)
+(defun AS4:parse-layer-id (lname / parts p1 p2 tp)
   (cond
+    ;; layers named with the layer name template (AS4SETTINGS) first
+    ((and (= *AS4:LAYERFIELD* "Template")
+          (setq tp (AS4:layer-id-from-tpl lname *AS4:LAYERTPL*)))
+      tp)
     ((AS4:all-digits lname) (cons (atoi lname) ""))
     (t
       (setq parts (AS4:split lname "_"))
@@ -3283,7 +3859,7 @@
 )
 
 ;; core auto-tagging routine, shared between AS4TAGFROMLAYER and
-;; AS4XPORTGISGEOJSON (called there as a preliminary step so lines that CAN be
+;; AS4XPORT GeoJson (called there as a preliminary step so lines that CAN be
 ;; tagged are complete before export, instead of exported with nulls).
 ;; Scans ss for untagged POLYLINE entities, derives ID/code from each
 ;; one's layer name, shows a dry-run summary, and - after confirmation -
@@ -3291,9 +3867,9 @@
 ;; alone (still untagged) so the caller can decide how to handle them.
 (defun AS4:auto-tag-lines (ss / i ent edata lname parsed pts todo skiplayers
                     alreadycount nogeocount unparsecount gkw cnt item
-                    idnum code idstring countassoc pair letters container
-                    zvals maxh minh flagpair closed shptype idcode codeid geomid)
-  (setq todo '() skiplayers '() alreadycount 0 nogeocount 0 unparsecount 0 countassoc '())
+                    idnum code idstring taken
+                    maxh minh flagpair closed shptype idcode codeid geomid p)
+  (setq todo '() skiplayers '() alreadycount 0 nogeocount 0 unparsecount 0)
 
   ;; pass 1: classify every POLYLINE in the selection - nothing is
   ;; written to the drawing yet
@@ -3351,22 +3927,20 @@
         (princ "\nSkipped tagging - nothing was changed.")
         (progn
           (setq cnt 0)
+          (setq taken (mapcar '(lambda (x) (AS4:geom-id-base (cadr x))) (AS4:drawing-geom-items)))
+          ;; maxH/minH per feature (ID) over all lines tagged in this
+          ;; batch, as AS4QGIS Psyche does it - collected first
+          (setq *AS4:ELEV* '())
+          (foreach item todo
+            (foreach p (nth 2 item) (AS4:bump-elev (car (nth 1 item)) (caddr p)))
+          )
           (foreach item todo
             (setq ent (nth 0 item) parsed (nth 1 item) pts (nth 2 item) edata (nth 3 item))
-            (setq idnum (car parsed) code (cdr parsed))
+            ;; code normalized like everywhere else: no spaces, empty -> "---"
+            (setq idnum (car parsed) code (AS4:norm-code (cdr parsed)))
             (setq idstring (AS4:pad4 idnum))
 
-            ;; container letter auto-increments per ID within this
-            ;; batch, so multiple lines for the same feature get
-            ;; distinct geom_ID values instead of colliding
-            (setq pair (assoc idnum countassoc))
-            (setq letters (if pair (1+ (cdr pair)) 0))
-            (setq countassoc (if pair (subst (cons idnum letters) pair countassoc) (cons (cons idnum letters) countassoc)))
-            (setq container (if (< letters 26) (chr (+ 65 letters)) "Z"))
-
-            (setq zvals (mapcar '(lambda (p) (caddr p)) pts))
-            (setq maxh (apply 'max zvals))
-            (setq minh (apply 'min zvals))
+            (setq maxh (car (AS4:get-elev idnum)) minh (cadr (AS4:get-elev idnum)))
 
             (setq flagpair (assoc 70 edata))
             (setq closed (and flagpair (= 1 (logand (cdr flagpair) 1))))
@@ -3374,7 +3948,14 @@
 
             (setq idcode (strcat idstring "_" code))
             (setq codeid (strcat code "_" idstring))
-            (setq geomid (strcat idstring container shptype))
+            ;; container letter: A if that geom_ID is still free in the
+            ;; drawing, otherwise the next free letter - so several lines
+            ;; of one feature never share a geom_ID
+            (setq geomid (strcat idstring "A" shptype))
+            (if (member geomid taken)
+              (setq geomid (cond ((AS4:free-geom-id geomid taken)) (T geomid)))
+            )
+            (setq taken (cons geomid taken))
 
             (AS4:add-xdata ent (list
               (cons "ID" idnum) (cons "IDstring" idstring)
@@ -3391,6 +3972,9 @@
       )
     )
   )
+  ;; finally: every geom_ID in the drawing once only (duplicates from
+  ;; copy/paste, merged drawings or pre-1.3.8 "_2" suffixes)
+  (AS4:fix-geom-ids)
 )
 
 (defun c:AS4TAGFROMLAYER ( / ss)
@@ -5285,14 +5869,14 @@
     "AS4XPORT" "AS4ZOOM"
   ))
   (setq descs (list
-    "Reads an ArchSurv delimited text file and builds the classified drawing - point symbols, lines/polygons, posthole circles, all attributed. Usage: run it, select the text file, review the command-line summary."
+    "Reads an ArchSurv delimited text file and builds the classified drawing - point symbols, lines/polygons, posthole circles, all attributed (geom_ID on every line/polygon, maxH/minH per feature). The same point_ID measured again starts a new, separate line, which gets the next free container letter (0001A02 -> 0001B02). Feature numbers may have 4-6 digits, sequence numbers 3-6; unusual ID lengths are reported. Lines listed in a file NAME_void.csv next to the input file NAME.csv are left out. Usage: run it, select the text file, review the command-line summary."
     "The only entry point for the reference survey grid - a menu with 2 steps: Grid (draws crosses at round coordinates over a picked window) and Label (labels selected points with their X/Y coordinates). Usage: run it, type the first letter of the step you want (G/L), repeat as needed, X to exit."
     "Zooms to and selects every object, of any type, on a layer matching a wildcard pattern (* = any characters, ? = one character; comma-separated for several layers). Usage: run it, then click an object (its layer), press Enter (current layer), or type pattern(s) (e.g. *193* or *193*,AS4_*)."
     "Zooms to and selects every object belonging to one or several (comma-separated) feature IDs/codes, across all layers, via block attribute/Xdata - not layer name. Usage: run it, then click an object (its ID, or its code if it has no ID), press Enter (all AS4 objects on the current layer), or type ID(s)/code(s), comma-separated (e.g. 40 or 4,12,VF,FUND)."
-    "The only entry point for configuration - a menu with 6 steps: Layerstructure, Vector, Symbol, Text, Export (defaults), Default (factory reset). Usage: run it, type the first letter of the step you want (L/V/S/T/E/D), repeat as needed, X to exit."
+    "The only entry point for configuration - a menu with 6 steps: Layerstructure (incl. a free layer name Template such as *202616*_ID_Code_*RZ*), Vector, Symbol, Text, Export (defaults), Default (factory reset). Usage: run it, type the first letter of the step you want (L/V/S/T/E/D), repeat as needed, X to exit."
     "Prints the AS4CAD version and every current setting to the command line. Usage: just run it, no prompts."
     "Links an external table (e.g. a CSV exported from the excavation database; delimiter auto-detected) to the layers via an ID read out of the layer names; the file is re-read on every use, so overwriting it updates everything. A menu with 9 steps: Link (file, key column, layer-name template such as ID_ID_*_*; remembered for next time), Report (matching, optional CSV list), Columns (overview), Filter (several criteria, then Select/Zoom/Isolate = ISOLATEOBJECTS on the matching layers, or Offlayers = all other layers off), RGB-via-column (colors the layers with the color values stored in a table column, empty = white), Name (rename layers from table columns; layers that get the same name are merged; with preview, log and reVert), Info (click an object or type a key: shows the table row and its layers), Back (UNISOLATEOBJECTS, restore visibility and colors), Unlink. Usage: run it, type the first letter of the step (L/R/C/F/G/N/I/B/U), X to exit."
-    "Bulk-scans lines/polygons with no AS4CAD attributes and derives ID/code from their layer name (e.g. lines traced over a photogrammetry mesh). Usage: run it, select objects or Enter for the whole drawing, review the summary, confirm."
+    "Bulk-scans lines/polygons with no AS4CAD attributes and derives ID/code from their layer name (e.g. lines traced over a photogrammetry mesh; also layer names made with a layer name template). Afterwards it makes every geom_ID in the drawing unique (copied lines, merged drawings, pre-1.3.8 names); this also runs before every GeoJson export. Usage: run it, select objects or Enter for the whole drawing, review the summary, confirm."
     "The only entry point for exporting - a menu with 2 steps: Csv (point symbols, Raw or full Schema) and GeoJson (points and lines/polygons together, geometry and attributes in one; optionally mirrors polygons as an additional polyline feature, like AS4QGIS's own mirror option). Usage: run it, type the first letter of the step you want (C/G), repeat as needed, X to exit."
     "Zooms to every object matching a search term, without selecting them - a term containing * or ? is matched as a layer name pattern (any entity type); anything else as a feature ID or code (block attribute/Xdata). Usage: run it, then click an object (its ID/code, or its layer if it has none), press Enter (current layer), or type ID(s)/code(s) (e.g. 40, VF) or layer pattern(s) with * or ? (e.g. *193*)."
   ))

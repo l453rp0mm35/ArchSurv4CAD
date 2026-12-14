@@ -1,7 +1,7 @@
 ;;; ============================================================================
 ;;; AS4CAD.lsp
 ;;; ArchSurv4QGIS - CAD port of the Synthesis workflow (AutoLISP / FLISP)
-;;; Version 1.3.8
+;;; Version 1.3.9
 ;;;
 ;;; Reads a delimited text file exported from a survey device, parses the
 ;;; ArchSurv point_ID scheme (10 characters, longer forms too) (see AS4QGIS documentation), and
@@ -13,6 +13,12 @@
 ;;;
 ;;; Commands:
 ;;;   AS4IMPORT         - read an ArchSurv text file and build the drawing
+;;;   AS4REIMPORT       - import a corrected file again: replaces every
+;;;                       object whose originfile has the same file name
+;;;   AS4XDATA          - click objects to list their AS4 data (Xdata, which
+;;;                       the Properties palette does not show)
+;;;   AS4OPTIHATCH      - one hatch for the selected lines of a feature,
+;;;                       also when they are a mix of open and closed lines
 ;;;   AS4SETTINGS       - the only entry point for configuration; a menu
 ;;;                       with six steps, jumped to by typing the letter
 ;;;                       shown:
@@ -21,8 +27,10 @@
 ;;;                       *202616*_ID_Code_*RZ* -> 202616_193_VF_RZ), then A/B/C/D prompts deciding,
 ;;;                       per point category, whether that category's
 ;;;                       symbols get a prefixed layer, a suffixed layer,
-;;;                       share the feature's own layer, or go into one
-;;;                       collective layer for that type
+;;;                       share the feature's own layer, go into one
+;;;                       collective layer for that type, or (T) get a
+;;;                       layer named by a template of their own
+;;;                       (ID, IDstr, Code, PointType, Nr, *text*)
 ;;;                       Vector - color and lineweight for the five
 ;;;                       line/polygon shape-type groups (feature
 ;;;                       02/03/61/06, sample 52/53, find 72/73, trench
@@ -245,7 +253,7 @@
 ;; -----------------------------------------------------------------------
 ;; global settings (defaults kept intentionally small)
 ;; -----------------------------------------------------------------------
-(setq *AS4:VERSION* "1.3.8")
+(setq *AS4:VERSION* "1.3.9")
 ;; true color constants (no exact ACI equivalent) - used as the factory
 ;; default for sample (brown) and find (light blue) colors throughout
 (setq *AS4:TC-BROWN* 9127187)      ;; RGB(139,69,19)
@@ -263,12 +271,22 @@
 ;;   "B" - own layer, named with a category SUFFIX (e.g. <feature>_heights)
 ;;   "C" - shares the per-feature layer with that feature's lines/polygons
 ;;   "D" - one shared collective layer for every occurrence of that type
+;;   "E" - samples/finds only: one layer per measurement
+;;   "T" - own layer, named by that category's template (*AS4:TPL-...*)
 (if (not *AS4:MODE-HEIGHTS*)  (setq *AS4:MODE-HEIGHTS* "C"))
 (if (not *AS4:MODE-SAMPLES*)  (setq *AS4:MODE-SAMPLES* "B"))
 (if (not *AS4:MODE-FINDS*)    (setq *AS4:MODE-FINDS* "B"))
 (if (not *AS4:MODE-MARKERS*)  (setq *AS4:MODE-MARKERS* "B"))
 (if (not *AS4:MODE-SECTIONS*) (setq *AS4:MODE-SECTIONS* "B"))
 (if (not *AS4:MODE-FIXED*)    (setq *AS4:MODE-FIXED* "D"))
+;; mode "T" - own layer named by a template of its own per category
+;; (parts ID, IDstr, Code, PointType, Nr, *text*; see AS4:sym-layer-from-tpl)
+(if (not *AS4:TPL-HEIGHTS*)  (setq *AS4:TPL-HEIGHTS* "ID_PointType"))
+(if (not *AS4:TPL-SAMPLES*)  (setq *AS4:TPL-SAMPLES* "ID_PointType"))
+(if (not *AS4:TPL-FINDS*)    (setq *AS4:TPL-FINDS* "ID_PointType"))
+(if (not *AS4:TPL-MARKERS*)  (setq *AS4:TPL-MARKERS* "ID_PointType"))
+(if (not *AS4:TPL-SECTIONS*) (setq *AS4:TPL-SECTIONS* "ID_PointType"))
+(if (not *AS4:TPL-FIXED*)    (setq *AS4:TPL-FIXED* "ID_PointType"))
 
 ;; per-symbol-type appearance, set via AS4SETTINGS' Symbol step. Shape is one of
 ;; "Circle"/"Triangle"/"Square"/"Hexagon"; marker (the centre mark) is one
@@ -405,69 +423,169 @@
 (defun AS4:num-to-str (n) (if n (itoa n) "NIL"))
 (defun AS4:str-to-num (s) (if (= s "NIL") nil (atoi s)))
 
-(defun AS4:save-settings-to (path / f)
+;; collects every AS4CAD setting as a list of "KEY=value" lines
+(defun AS4:settings-lines ()
+  (list
+    (strcat "LAYERFIELD=" *AS4:LAYERFIELD*)
+    (strcat "LAYERTPL=" *AS4:LAYERTPL*)
+    (strcat "VERTEXRADIUS=" (rtos *AS4:VERTEXRADIUS* 2 3))
+    (strcat "TEXTHEIGHT=" (rtos *AS4:TEXTHEIGHT* 2 3))
+    (strcat "SYMBOLSCALE=" (rtos *AS4:SYMBOLSCALE* 2 3))
+    (strcat "MODE-HEIGHTS=" *AS4:MODE-HEIGHTS*)
+    (strcat "MODE-SAMPLES=" *AS4:MODE-SAMPLES*)
+    (strcat "MODE-FINDS=" *AS4:MODE-FINDS*)
+    (strcat "MODE-MARKERS=" *AS4:MODE-MARKERS*)
+    (strcat "MODE-SECTIONS=" *AS4:MODE-SECTIONS*)
+    (strcat "MODE-FIXED=" *AS4:MODE-FIXED*)
+    (strcat "TPL-HEIGHTS=" *AS4:TPL-HEIGHTS*)
+    (strcat "TPL-SAMPLES=" *AS4:TPL-SAMPLES*)
+    (strcat "TPL-FINDS=" *AS4:TPL-FINDS*)
+    (strcat "TPL-MARKERS=" *AS4:TPL-MARKERS*)
+    (strcat "TPL-SECTIONS=" *AS4:TPL-SECTIONS*)
+    (strcat "TPL-FIXED=" *AS4:TPL-FIXED*)
+    (strcat "SHAPE-FIXED=" *AS4:SHAPE-FIXED*)
+    (strcat "MARKER-FIXED=" *AS4:MARKER-FIXED*)
+    (strcat "COLOR-FIXED=" (AS4:color-to-str *AS4:COLOR-FIXED*))
+    (strcat "CROSSCOLOR-FIXED=" (AS4:color-to-str *AS4:CROSSCOLOR-FIXED*))
+    (strcat "SHAPE-STATION=" *AS4:SHAPE-STATION*)
+    (strcat "MARKER-STATION=" *AS4:MARKER-STATION*)
+    (strcat "COLOR-STATION=" (AS4:color-to-str *AS4:COLOR-STATION*))
+    (strcat "CROSSCOLOR-STATION=" (AS4:color-to-str *AS4:CROSSCOLOR-STATION*))
+    (strcat "SHAPE-SAMPLE=" *AS4:SHAPE-SAMPLE*)
+    (strcat "MARKER-SAMPLE=" *AS4:MARKER-SAMPLE*)
+    (strcat "COLOR-SAMPLE=" (AS4:color-to-str *AS4:COLOR-SAMPLE*))
+    (strcat "CROSSCOLOR-SAMPLE=" (AS4:color-to-str *AS4:CROSSCOLOR-SAMPLE*))
+    (strcat "SHAPE-FIND=" *AS4:SHAPE-FIND*)
+    (strcat "MARKER-FIND=" *AS4:MARKER-FIND*)
+    (strcat "COLOR-FIND=" (AS4:color-to-str *AS4:COLOR-FIND*))
+    (strcat "CROSSCOLOR-FIND=" (AS4:color-to-str *AS4:CROSSCOLOR-FIND*))
+    (strcat "SHAPE-MARKER3D=" *AS4:SHAPE-MARKER3D*)
+    (strcat "MARKER-MARKER3D=" *AS4:MARKER-MARKER3D*)
+    (strcat "COLOR-MARKER3D=" (AS4:color-to-str *AS4:COLOR-MARKER3D*))
+    (strcat "CROSSCOLOR-MARKER3D=" (AS4:color-to-str *AS4:CROSSCOLOR-MARKER3D*))
+    (strcat "VCOLOR-FEATURE=" (AS4:color-to-str *AS4:VCOLOR-FEATURE*))
+    (strcat "VLW-FEATURE=" (AS4:num-to-str *AS4:VLW-FEATURE*))
+    (strcat "VCOLOR-SAMPLE=" (AS4:color-to-str *AS4:VCOLOR-SAMPLE*))
+    (strcat "VLW-SAMPLE=" (AS4:num-to-str *AS4:VLW-SAMPLE*))
+    (strcat "VCOLOR-FIND=" (AS4:color-to-str *AS4:VCOLOR-FIND*))
+    (strcat "VLW-FIND=" (AS4:num-to-str *AS4:VLW-FIND*))
+    (strcat "VCOLOR-TRENCH=" (AS4:color-to-str *AS4:VCOLOR-TRENCH*))
+    (strcat "VLW-TRENCH=" (AS4:num-to-str *AS4:VLW-TRENCH*))
+    (strcat "VCOLOR-SECTION=" (AS4:color-to-str *AS4:VCOLOR-SECTION*))
+    (strcat "VLW-SECTION=" (AS4:num-to-str *AS4:VLW-SECTION*))
+    (strcat "TEXTSIZE-FIXED=" (rtos *AS4:TEXTSIZE-FIXED* 2 3))
+    (strcat "TEXTCOLOR-FIXED=" (AS4:color-to-str *AS4:TEXTCOLOR-FIXED*))
+    (strcat "TEXTSIZE-STATION=" (rtos *AS4:TEXTSIZE-STATION* 2 3))
+    (strcat "TEXTCOLOR-STATION=" (AS4:color-to-str *AS4:TEXTCOLOR-STATION*))
+    (strcat "TEXTSIZE-SAMPLE=" (rtos *AS4:TEXTSIZE-SAMPLE* 2 3))
+    (strcat "TEXTCOLOR-SAMPLE=" (AS4:color-to-str *AS4:TEXTCOLOR-SAMPLE*))
+    (strcat "TEXTSIZE-FIND=" (rtos *AS4:TEXTSIZE-FIND* 2 3))
+    (strcat "TEXTCOLOR-FIND=" (AS4:color-to-str *AS4:TEXTCOLOR-FIND*))
+    (strcat "TEXTSIZE-HEIGHT=" (rtos *AS4:TEXTSIZE-HEIGHT* 2 3))
+    (strcat "TEXTCOLOR-HEIGHT=" (AS4:color-to-str *AS4:TEXTCOLOR-HEIGHT*))
+    (strcat "TEXTSIZE-MARKER3D=" (rtos *AS4:TEXTSIZE-MARKER3D* 2 3))
+    (strcat "TEXTCOLOR-MARKER3D=" (AS4:color-to-str *AS4:TEXTCOLOR-MARKER3D*))
+    (strcat "TEXTSIZE-SECTION=" (rtos *AS4:TEXTSIZE-SECTION* 2 3))
+    (strcat "TEXTCOLOR-SECTION=" (AS4:color-to-str *AS4:TEXTCOLOR-SECTION*))
+    (strcat "XPORT-FORMAT=" *AS4:XPORT-FORMAT*)
+    (strcat "XPORT-EPSG=" *AS4:XPORT-EPSG*)
+  )
+)
+
+;; -----------------------------------------------------------------------
+;; records in the settings file: AS4TABLE keeps its links, its last choices
+;; and the original layer state there as tab-separated lines starting with
+;; a tag (TABLE-LINK, TABLE-DEFAULT, TABLE-STATE), so a folder holds one
+;; settings file only. Up to 1.3.8 these were separate files
+;; (as4cad_tables.dat, as4cad_tabledefaults.dat, as4cad_tablestate.dat);
+;; they are still read as long as the settings file has no such records,
+;; and removed when the records are written the next time.
+;; -----------------------------------------------------------------------
+(defun AS4:tag-p (line tag)
+  (and (>= (strlen line) (strlen tag)) (= (substr line 1 (strlen tag)) tag))
+)
+
+;; lines of a file starting with tag, or nil
+(defun AS4:store-read (path tag / f line out)
+  (setq out '())
+  (if (and path (findfile path) (setq f (open path "r")))
+    (progn
+      (while (setq line (read-line f))
+        (if (AS4:tag-p line tag) (setq out (cons line out))))
+      (close f)))
+  (reverse out)
+)
+
+;; replaces the lines starting with tag by lines; every other line stays
+(defun AS4:store-write (path tag lines / f line keep)
   (if path
     (progn
+      (setq keep '())
+      (if (and (findfile path) (setq f (open path "r")))
+        (progn
+          (while (setq line (read-line f))
+            (if (not (AS4:tag-p line tag)) (setq keep (cons line keep))))
+          (close f)))
+      (if (setq f (open path "w"))
+        (progn
+          (foreach line (reverse keep) (write-line line f))
+          (foreach line lines (write-line line f))
+          (close f)
+          T))))
+)
+
+;; the record lines of tag; if there are none, the lines of the older
+;; separate file, each with prefix in front (= the same record format)
+(defun AS4:store-or-old (path tag oldpath prefix / out f line)
+  (setq out (AS4:store-read path tag))
+  (if (and (null out) oldpath (findfile oldpath) (setq f (open oldpath "r")))
+    (progn
+      (while (setq line (read-line f)) (setq out (cons (strcat prefix line) out)))
+      (close f)
+      (setq out (reverse out))))
+  out
+)
+
+;; removes an older separate file once its records are in the settings file
+(defun AS4:store-drop-old (oldpath / f)
+  (if (and oldpath (findfile oldpath))
+    (if (vl-catch-all-error-p (vl-catch-all-apply 'vl-file-delete (list oldpath)))
+      (if (setq f (open oldpath "w")) (close f))))
+)
+
+;; an older separate file next to the drawing (name) or in the home folder
+(defun AS4:old-file (name home / d)
+  (setq d (if home (AS4:home-dir) (getvar "DWGPREFIX")))
+  (if (and d (> (strlen d) 0)) (strcat d (if home "." "") name) nil)
+)
+
+;; the KEY part of a "KEY=value" line, or nil
+(defun AS4:setting-key (line / eq)
+  (setq eq (vl-string-search "=" line))
+  (if eq (substr line 1 eq) nil)
+)
+
+;; writes the settings file. Every line AS4CAD settings do not write
+;; themselves is kept (AS4TABLE records, lines of other tools), so one
+;; settings file per folder holds everything.
+(defun AS4:save-settings-to (path / f own keys keep line k)
+  (if path
+    (progn
+      (setq own (AS4:settings-lines) keys (mapcar 'AS4:setting-key own) keep '())
+      (if (and (findfile path) (setq f (open path "r")))
+        (progn
+          (while (setq line (read-line f))
+            (setq k (AS4:setting-key line))
+            (if (not (and k (member k keys))) (setq keep (cons line keep)))
+          )
+          (close f)
+        )
+      )
       (setq f (open path "w"))
       (if f
         (progn
-          (write-line (strcat "LAYERFIELD=" *AS4:LAYERFIELD*) f)
-          (write-line (strcat "LAYERTPL=" *AS4:LAYERTPL*) f)
-          (write-line (strcat "VERTEXRADIUS=" (rtos *AS4:VERTEXRADIUS* 2 3)) f)
-          (write-line (strcat "TEXTHEIGHT=" (rtos *AS4:TEXTHEIGHT* 2 3)) f)
-          (write-line (strcat "SYMBOLSCALE=" (rtos *AS4:SYMBOLSCALE* 2 3)) f)
-          (write-line (strcat "MODE-HEIGHTS=" *AS4:MODE-HEIGHTS*) f)
-          (write-line (strcat "MODE-SAMPLES=" *AS4:MODE-SAMPLES*) f)
-          (write-line (strcat "MODE-FINDS=" *AS4:MODE-FINDS*) f)
-          (write-line (strcat "MODE-MARKERS=" *AS4:MODE-MARKERS*) f)
-          (write-line (strcat "MODE-SECTIONS=" *AS4:MODE-SECTIONS*) f)
-          (write-line (strcat "MODE-FIXED=" *AS4:MODE-FIXED*) f)
-          (write-line (strcat "SHAPE-FIXED=" *AS4:SHAPE-FIXED*) f)
-          (write-line (strcat "MARKER-FIXED=" *AS4:MARKER-FIXED*) f)
-          (write-line (strcat "COLOR-FIXED=" (AS4:color-to-str *AS4:COLOR-FIXED*)) f)
-          (write-line (strcat "CROSSCOLOR-FIXED=" (AS4:color-to-str *AS4:CROSSCOLOR-FIXED*)) f)
-          (write-line (strcat "SHAPE-STATION=" *AS4:SHAPE-STATION*) f)
-          (write-line (strcat "MARKER-STATION=" *AS4:MARKER-STATION*) f)
-          (write-line (strcat "COLOR-STATION=" (AS4:color-to-str *AS4:COLOR-STATION*)) f)
-          (write-line (strcat "CROSSCOLOR-STATION=" (AS4:color-to-str *AS4:CROSSCOLOR-STATION*)) f)
-          (write-line (strcat "SHAPE-SAMPLE=" *AS4:SHAPE-SAMPLE*) f)
-          (write-line (strcat "MARKER-SAMPLE=" *AS4:MARKER-SAMPLE*) f)
-          (write-line (strcat "COLOR-SAMPLE=" (AS4:color-to-str *AS4:COLOR-SAMPLE*)) f)
-          (write-line (strcat "CROSSCOLOR-SAMPLE=" (AS4:color-to-str *AS4:CROSSCOLOR-SAMPLE*)) f)
-          (write-line (strcat "SHAPE-FIND=" *AS4:SHAPE-FIND*) f)
-          (write-line (strcat "MARKER-FIND=" *AS4:MARKER-FIND*) f)
-          (write-line (strcat "COLOR-FIND=" (AS4:color-to-str *AS4:COLOR-FIND*)) f)
-          (write-line (strcat "CROSSCOLOR-FIND=" (AS4:color-to-str *AS4:CROSSCOLOR-FIND*)) f)
-          (write-line (strcat "SHAPE-MARKER3D=" *AS4:SHAPE-MARKER3D*) f)
-          (write-line (strcat "MARKER-MARKER3D=" *AS4:MARKER-MARKER3D*) f)
-          (write-line (strcat "COLOR-MARKER3D=" (AS4:color-to-str *AS4:COLOR-MARKER3D*)) f)
-          (write-line (strcat "CROSSCOLOR-MARKER3D=" (AS4:color-to-str *AS4:CROSSCOLOR-MARKER3D*)) f)
-          (write-line (strcat "VCOLOR-FEATURE=" (AS4:color-to-str *AS4:VCOLOR-FEATURE*)) f)
-          (write-line (strcat "VLW-FEATURE=" (AS4:num-to-str *AS4:VLW-FEATURE*)) f)
-          (write-line (strcat "VCOLOR-SAMPLE=" (AS4:color-to-str *AS4:VCOLOR-SAMPLE*)) f)
-          (write-line (strcat "VLW-SAMPLE=" (AS4:num-to-str *AS4:VLW-SAMPLE*)) f)
-          (write-line (strcat "VCOLOR-FIND=" (AS4:color-to-str *AS4:VCOLOR-FIND*)) f)
-          (write-line (strcat "VLW-FIND=" (AS4:num-to-str *AS4:VLW-FIND*)) f)
-          (write-line (strcat "VCOLOR-TRENCH=" (AS4:color-to-str *AS4:VCOLOR-TRENCH*)) f)
-          (write-line (strcat "VLW-TRENCH=" (AS4:num-to-str *AS4:VLW-TRENCH*)) f)
-          (write-line (strcat "VCOLOR-SECTION=" (AS4:color-to-str *AS4:VCOLOR-SECTION*)) f)
-          (write-line (strcat "VLW-SECTION=" (AS4:num-to-str *AS4:VLW-SECTION*)) f)
-          (write-line (strcat "TEXTSIZE-FIXED=" (rtos *AS4:TEXTSIZE-FIXED* 2 3)) f)
-          (write-line (strcat "TEXTCOLOR-FIXED=" (AS4:color-to-str *AS4:TEXTCOLOR-FIXED*)) f)
-          (write-line (strcat "TEXTSIZE-STATION=" (rtos *AS4:TEXTSIZE-STATION* 2 3)) f)
-          (write-line (strcat "TEXTCOLOR-STATION=" (AS4:color-to-str *AS4:TEXTCOLOR-STATION*)) f)
-          (write-line (strcat "TEXTSIZE-SAMPLE=" (rtos *AS4:TEXTSIZE-SAMPLE* 2 3)) f)
-          (write-line (strcat "TEXTCOLOR-SAMPLE=" (AS4:color-to-str *AS4:TEXTCOLOR-SAMPLE*)) f)
-          (write-line (strcat "TEXTSIZE-FIND=" (rtos *AS4:TEXTSIZE-FIND* 2 3)) f)
-          (write-line (strcat "TEXTCOLOR-FIND=" (AS4:color-to-str *AS4:TEXTCOLOR-FIND*)) f)
-          (write-line (strcat "TEXTSIZE-HEIGHT=" (rtos *AS4:TEXTSIZE-HEIGHT* 2 3)) f)
-          (write-line (strcat "TEXTCOLOR-HEIGHT=" (AS4:color-to-str *AS4:TEXTCOLOR-HEIGHT*)) f)
-          (write-line (strcat "TEXTSIZE-MARKER3D=" (rtos *AS4:TEXTSIZE-MARKER3D* 2 3)) f)
-          (write-line (strcat "TEXTCOLOR-MARKER3D=" (AS4:color-to-str *AS4:TEXTCOLOR-MARKER3D*)) f)
-          (write-line (strcat "TEXTSIZE-SECTION=" (rtos *AS4:TEXTSIZE-SECTION* 2 3)) f)
-          (write-line (strcat "TEXTCOLOR-SECTION=" (AS4:color-to-str *AS4:TEXTCOLOR-SECTION*)) f)
-          (write-line (strcat "XPORT-FORMAT=" *AS4:XPORT-FORMAT*) f)
-          (write-line (strcat "XPORT-EPSG=" *AS4:XPORT-EPSG*) f)
+          (foreach line own (write-line line f))
+          (foreach line (reverse keep) (write-line line f))
           (close f)
         )
       )
@@ -490,6 +608,12 @@
     ((= key "MODE-MARKERS") (setq *AS4:MODE-MARKERS* val))
     ((= key "MODE-SECTIONS") (setq *AS4:MODE-SECTIONS* val))
     ((= key "MODE-FIXED") (setq *AS4:MODE-FIXED* val))
+    ((= key "TPL-HEIGHTS") (if (> (strlen val) 0) (setq *AS4:TPL-HEIGHTS* val)))
+    ((= key "TPL-SAMPLES") (if (> (strlen val) 0) (setq *AS4:TPL-SAMPLES* val)))
+    ((= key "TPL-FINDS") (if (> (strlen val) 0) (setq *AS4:TPL-FINDS* val)))
+    ((= key "TPL-MARKERS") (if (> (strlen val) 0) (setq *AS4:TPL-MARKERS* val)))
+    ((= key "TPL-SECTIONS") (if (> (strlen val) 0) (setq *AS4:TPL-SECTIONS* val)))
+    ((= key "TPL-FIXED") (if (> (strlen val) 0) (setq *AS4:TPL-FIXED* val)))
     ((= key "SHAPE-FIXED") (setq *AS4:SHAPE-FIXED* val))
     ((= key "MARKER-FIXED") (setq *AS4:MARKER-FIXED* val))
     ((= key "COLOR-FIXED") (setq *AS4:COLOR-FIXED* (AS4:str-to-color val)))
@@ -621,6 +745,9 @@
   (setq *AS4:MODE-MARKERS* "B")
   (setq *AS4:MODE-SECTIONS* "B")
   (setq *AS4:MODE-FIXED* "D")
+  (setq *AS4:TPL-HEIGHTS* "ID_PointType")  (setq *AS4:TPL-SAMPLES* "ID_PointType")
+  (setq *AS4:TPL-FINDS* "ID_PointType")    (setq *AS4:TPL-MARKERS* "ID_PointType")
+  (setq *AS4:TPL-SECTIONS* "ID_PointType") (setq *AS4:TPL-FIXED* "ID_PointType")
   (setq *AS4:SHAPE-FIXED* "Circle")      (setq *AS4:MARKER-FIXED* "Crosshair")
   (setq *AS4:COLOR-FIXED* (cons 62 1))   (setq *AS4:CROSSCOLOR-FIXED* (cons 62 8))
   (setq *AS4:SHAPE-STATION* "Circle")    (setq *AS4:MARKER-STATION* "Crosshair")
@@ -691,6 +818,10 @@
   (princ)
 )
 
+(defun AS4:status-sym-tpl (label mode tpl)
+  (if (= mode "T") (princ (strcat "\n  " label " T: " tpl)))
+)
+
 (defun c:AS4STATUS ()
   (princ (strcat "\nAS4CAD version: " *AS4:VERSION*))
   (princ (strcat "\nLayer field:  " *AS4:LAYERFIELD*
@@ -701,8 +832,16 @@
   (princ (strcat "\nLayer mode - heights=" *AS4:MODE-HEIGHTS* " samples=" *AS4:MODE-SAMPLES*
                  " finds=" *AS4:MODE-FINDS* " markers=" *AS4:MODE-MARKERS*
                  " sections=" *AS4:MODE-SECTIONS* " fixed=" *AS4:MODE-FIXED*))
+  (AS4:status-sym-tpl "heights" *AS4:MODE-HEIGHTS* *AS4:TPL-HEIGHTS*)
+  (AS4:status-sym-tpl "samples" *AS4:MODE-SAMPLES* *AS4:TPL-SAMPLES*)
+  (AS4:status-sym-tpl "finds" *AS4:MODE-FINDS* *AS4:TPL-FINDS*)
+  (AS4:status-sym-tpl "markers" *AS4:MODE-MARKERS* *AS4:TPL-MARKERS*)
+  (AS4:status-sym-tpl "sections" *AS4:MODE-SECTIONS* *AS4:TPL-SECTIONS*)
+  (AS4:status-sym-tpl "fixed" *AS4:MODE-FIXED* *AS4:TPL-FIXED*)
   (princ (strcat "\nExport format (AS4XPORT's Csv default): " *AS4:XPORT-FORMAT*))
   (princ (strcat "\nExport EPSG (AS4XPORT's GeoJson default):     " (if (> (strlen *AS4:XPORT-EPSG*) 0) *AS4:XPORT-EPSG* "(ask each time)")))
+  (AS4OH:load-settings)
+  (princ (strcat "\nAS4OPTIHATCH: " (AS4OH:settings-text)))
 
   (princ)
 )
@@ -748,6 +887,49 @@
   (if old (vl-catch-all-apply 'setvar (list "INPUTSEARCHOPTIONS" old)))
 )
 
+;; asks for one point category's own layer name template (mode T) and
+;; returns it; a template without ID or IDstr is refused (the old one is
+;; kept), since every symbol of that category would share one layer
+(defun AS4:ask-sym-tpl (label ptype current / tpl)
+  (princ (strcat "\n" label " template - parts joined by _ (or - . space ...):"))
+  (princ (strcat "\n  ID = 193, IDstr = 0193, Code = code of the point, PointType = " ptype ","))
+  (princ "\n  Nr = running number, *text* = fixed text")
+  (setq tpl (AS4:trim (getstring T (strcat "\nTemplate <" current ">: "))))
+  (if (= (strlen tpl) 0) (setq tpl current))
+  (cond
+    ((not (or (AS4:sym-tpl-uses tpl "ID") (AS4:sym-tpl-uses tpl "IDSTR")))
+      (princ (strcat "\nThe template has no ID or IDstr part - kept: " current))
+      (setq tpl current))
+    (T (princ (strcat "\nExample: feature 193, code FU, no. 5 -> "
+                      (AS4:sym-layer-from-tpl tpl 193 "0193" "FU" ptype 5)))))
+  tpl
+)
+
+;; one note line if two categories in mode T share a template without
+;; PointType - their symbols then land on the same layers
+(defun AS4:warn-same-sym-tpl ( / lst seen e dup)
+  (setq lst (list (list "heights" *AS4:MODE-HEIGHTS* *AS4:TPL-HEIGHTS*)
+                  (list "samples" *AS4:MODE-SAMPLES* *AS4:TPL-SAMPLES*)
+                  (list "finds" *AS4:MODE-FINDS* *AS4:TPL-FINDS*)
+                  (list "markers" *AS4:MODE-MARKERS* *AS4:TPL-MARKERS*)
+                  (list "sections" *AS4:MODE-SECTIONS* *AS4:TPL-SECTIONS*)
+                  (list "fixed" *AS4:MODE-FIXED* *AS4:TPL-FIXED*))
+        seen '() dup '())
+  (foreach e lst
+    (if (and (= (cadr e) "T") (not (AS4:sym-tpl-uses (caddr e) "POINTTYPE")))
+      (progn
+        (if (assoc (strcase (caddr e)) seen)
+          (setq dup (cons (strcat (cdr (assoc (strcase (caddr e)) seen)) "/" (car e)) dup))
+          (setq seen (cons (cons (strcase (caddr e)) (car e)) seen)))
+      )
+    )
+  )
+  (if dup
+    (princ (strcat "\nNote: same template without PointType for " (AS4:join-strings (reverse dup) ", ")
+                   " - these symbols share their layers."))
+  )
+)
+
 ;; AS4SETTINGS' Layerstructure step - all layer-related choices in one pass: first, which field
 ;; names the per-feature layer that lines/polygons (and any "C"-mode
 ;; symbols below) land on; then a quick A/B/C/D prompt per point category,
@@ -776,6 +958,8 @@
   (initget "IDnum IDstr IDnumCode IDstrCode CodeIDnum CodeIDstr Template")
   (setq kw (getkword
     (strcat "\nWhich field names the per-feature layer? [IDnum/IDstr/IDnumCode/IDstrCode/CodeIDnum/CodeIDstr/Template] <" (AS4:layerfield-display) ">: ")))
+  ;; Enter keeps the current choice - with Template the template is still asked
+  (if (not kw) (setq kw (AS4:layerfield-display)))
   (if (= kw "Template")
     (progn
       (princ "\nLayer name template - parts joined by _ (or - . space ...):")
@@ -798,41 +982,48 @@
     ((= kw "CodeIDstr") (setq *AS4:LAYERFIELD* "code_ID"))
     ((= kw "Template") (setq *AS4:LAYERFIELD* "Template"))
   )
-  (initget "A B C D")
+  (initget "A B C D T")
   (setq kw (getkword (strcat
-    "\nHeight points (01) - A: as4_heights_{ID}  B: {ID}_heights  C: shared with lines  D: as4_heights (all)"
-    "\nChoice [A/B/C/D] <" *AS4:MODE-HEIGHTS* ">: ")))
-  (if kw (setq *AS4:MODE-HEIGHTS* kw))
-  (initget "A B C D E")
+    "\nHeight points (01) - A: as4_heights_{ID}  B: {ID}_heights  C: shared with lines  D: as4_heights (all)  T: template"
+    "\nChoice [A/B/C/D/T] <" *AS4:MODE-HEIGHTS* ">: ")))
+  (if kw (setq *AS4:MODE-HEIGHTS* kw) (setq kw *AS4:MODE-HEIGHTS*))
+  (if (= kw "T") (setq *AS4:TPL-HEIGHTS* (AS4:ask-sym-tpl "Height points (01)" "heights" *AS4:TPL-HEIGHTS*)))
+  (initget "A B C D E T")
   (setq kw (getkword (strcat
-    "\nSamples (51/52/53) - A: as4_samples_{ID}  B: {ID}_sample  C: shared with lines  D: as4_samples (all)  E: as4_sample-{SEQ}_{ID} (one layer per sample)"
-    "\nChoice [A/B/C/D/E] <" *AS4:MODE-SAMPLES* ">: ")))
-  (if kw (setq *AS4:MODE-SAMPLES* kw))
-  (initget "A B C D E")
+    "\nSamples (51/52/53) - A: as4_samples_{ID}  B: {ID}_sample  C: shared with lines  D: as4_samples (all)  E: as4_sample-{SEQ}_{ID} (one layer per sample)  T: template"
+    "\nChoice [A/B/C/D/E/T] <" *AS4:MODE-SAMPLES* ">: ")))
+  (if kw (setq *AS4:MODE-SAMPLES* kw) (setq kw *AS4:MODE-SAMPLES*))
+  (if (= kw "T") (setq *AS4:TPL-SAMPLES* (AS4:ask-sym-tpl "Samples (51/52/53)" "sample" *AS4:TPL-SAMPLES*)))
+  (initget "A B C D E T")
   (setq kw (getkword (strcat
-    "\nFinds (71/72/73) - A: as4_finds_{ID}  B: {ID}_find  C: shared with lines  D: as4_finds (all)  E: as4_find-{SEQ}_{ID} (one layer per find)"
-    "\nChoice [A/B/C/D/E] <" *AS4:MODE-FINDS* ">: ")))
-  (if kw (setq *AS4:MODE-FINDS* kw))
-  (initget "A B C D")
+    "\nFinds (71/72/73) - A: as4_finds_{ID}  B: {ID}_find  C: shared with lines  D: as4_finds (all)  E: as4_find-{SEQ}_{ID} (one layer per find)  T: template"
+    "\nChoice [A/B/C/D/E/T] <" *AS4:MODE-FINDS* ">: ")))
+  (if kw (setq *AS4:MODE-FINDS* kw) (setq kw *AS4:MODE-FINDS*))
+  (if (= kw "T") (setq *AS4:TPL-FINDS* (AS4:ask-sym-tpl "Finds (71/72/73)" "find" *AS4:TPL-FINDS*)))
+  (initget "A B C D T")
   (setq kw (getkword (strcat
-    "\n3D markers (81) - A: as4_3d-markers_{ID}  B: {ID}_3D-marker  C: shared with lines  D: as4_3d-markers (all)"
-    "\nChoice [A/B/C/D] <" *AS4:MODE-MARKERS* ">: ")))
-  (if kw (setq *AS4:MODE-MARKERS* kw))
-  (initget "A B C D")
+    "\n3D markers (81) - A: as4_3d-markers_{ID}  B: {ID}_3D-marker  C: shared with lines  D: as4_3d-markers (all)  T: template"
+    "\nChoice [A/B/C/D/T] <" *AS4:MODE-MARKERS* ">: ")))
+  (if kw (setq *AS4:MODE-MARKERS* kw) (setq kw *AS4:MODE-MARKERS*))
+  (if (= kw "T") (setq *AS4:TPL-MARKERS* (AS4:ask-sym-tpl "3D markers (81)" "3D-marker" *AS4:TPL-MARKERS*)))
+  (initget "A B C D T")
   (setq kw (getkword (strcat
-    "\nSection nails (00) - A: as4_sections_{ID}  B: {ID}_section  C: shared with lines  D: as4_section-nails (all)"
-    "\nChoice [A/B/C/D] <" *AS4:MODE-SECTIONS* ">: ")))
-  (if kw (setq *AS4:MODE-SECTIONS* kw))
-  (initget "A B C D")
+    "\nSection nails (00) - A: as4_sections_{ID}  B: {ID}_section  C: shared with lines  D: as4_section-nails (all)  T: template"
+    "\nChoice [A/B/C/D/T] <" *AS4:MODE-SECTIONS* ">: ")))
+  (if kw (setq *AS4:MODE-SECTIONS* kw) (setq kw *AS4:MODE-SECTIONS*))
+  (if (= kw "T") (setq *AS4:TPL-SECTIONS* (AS4:ask-sym-tpl "Section nails (00)" "section" *AS4:TPL-SECTIONS*)))
+  (initget "A B C D T")
   (setq kw (getkword (strcat
-    "\nFixed points (91) - A: as4_fixed_{ID}  B: {ID}_fixed  C: shared with lines  D: as4_fixed-points (all)"
-    "\nChoice [A/B/C/D] <" *AS4:MODE-FIXED* ">: ")))
-  (if kw (setq *AS4:MODE-FIXED* kw))
+    "\nFixed points (91) - A: as4_fixed_{ID}  B: {ID}_fixed  C: shared with lines  D: as4_fixed-points (all)  T: template"
+    "\nChoice [A/B/C/D/T] <" *AS4:MODE-FIXED* ">: ")))
+  (if kw (setq *AS4:MODE-FIXED* kw) (setq kw *AS4:MODE-FIXED*))
+  (if (= kw "T") (setq *AS4:TPL-FIXED* (AS4:ask-sym-tpl "Fixed points (91)" "fixed" *AS4:TPL-FIXED*)))
   (initget "Yes No Y N")
   (setq gkw (AS4:norm-yn (getkword "\nAlso save as global default for every project? [Yes/No] <No>: ")))
   (AS4:restore-autocomplete oldiso)
   (AS4:save-settings)
   (if (= gkw "Yes") (AS4:save-settings-global))
+  (AS4:warn-same-sym-tpl)
   (princ (strcat "\nLayer assignment updated. field=" *AS4:LAYERFIELD*
                  " heights=" *AS4:MODE-HEIGHTS*
                  " samples=" *AS4:MODE-SAMPLES* " finds=" *AS4:MODE-FINDS*
@@ -1328,8 +1519,10 @@
 ;; cleanid is always just the plain ID: the unpadded number if
 ;; the layer field is number-based (ID/IDnumcode/codeIDnum), or the
 ;; 4-digit padded string if it is string-based (IDstring/ID_code/code_ID).
-(defun AS4:point-layer (mode layername cleanid prefix suffix collective esingular seq)
+(defun AS4:point-layer (mode layername idnum idstring code tpl prefix suffix collective esingular seq / cleanid)
+  (setq cleanid (AS4:clean-id idnum idstring))
   (cond
+    ((= mode "T") (AS4:ensure-layer (AS4:sym-layer-from-tpl tpl idnum idstring code (substr suffix 2) seq)))
     ((= mode "A") (AS4:ensure-layer (strcat "as4_" prefix cleanid)))
     ((= mode "B") (AS4:ensure-layer (strcat cleanid suffix)))
     ((= mode "E") (AS4:ensure-layer (strcat "as4_" esingular "-" (itoa seq) "_" cleanid)))
@@ -1447,6 +1640,43 @@
   (if (= out "") idstring out)
 )
 
+;; -----------------------------------------------------------------------
+;; symbol layer template (mode "T" per point category). The same syntax as
+;; the layer name template above, with two more parts:
+;;   PointType = the category word (heights, sample, find, 3D-marker,
+;;               section, fixed - the same word as in mode B)
+;;   Nr        = the running number of the measurement
+;; e.g. ID_PointType -> 193_find (same as mode B), ID_Code_PointType ->
+;; 193_FU_find (Code = the code of the point's own line)
+;; -----------------------------------------------------------------------
+(defun AS4:sym-part-kind (p)
+  (cond ((AS4:tbl-quoted p) "TEXT")
+        ((= (strcase p) "POINTTYPE") "POINTTYPE")
+        ((= (strcase p) "NR") "NR")
+        (T (AS4:tpl-part-kind p)))
+)
+
+(defun AS4:sym-tpl-uses (tpl kind / res p)
+  (foreach p (cadr (AS4:tbl-name-parse tpl))
+    (if (= (AS4:sym-part-kind p) kind) (setq res T)))
+  res
+)
+
+(defun AS4:sym-layer-from-tpl (tpl idnum idstring code ptype seq / pr sep out first p k v)
+  (setq pr (AS4:tbl-name-parse tpl) sep (car pr) out "" first T)
+  (if (not sep) (setq sep "_"))
+  (foreach p (cadr pr)
+    (setq k (AS4:sym-part-kind p))
+    (setq v (cond ((= k "ID") (itoa idnum)) ((= k "IDSTR") idstring)
+                  ((= k "CODE") code) ((= k "POINTTYPE") ptype)
+                  ((= k "NR") (itoa seq)) (T (AS4:tpl-text p))))
+    (if (> (strlen v) 0)
+      (setq out (if first v (strcat out sep v)) first nil))
+  )
+  (setq out (AS4:tbl-clean-name out))
+  (if (= out "") (strcat idstring "_" ptype) out)
+)
+
 ;; reads a layer name made with the template back: (idnum . code), or nil
 ;; if the name does not fit. Fixed parts must match exactly (case
 ;; ignored), ID/IDstr must be digits; the code may be missing from the
@@ -1502,7 +1732,7 @@
 ;; like AS4:add-text, but with an explicit text height, insertion point
 ;; and rotation (radians) instead of the standard diagonal offset from a
 ;; reference point - used where two related labels need distinct
-;; positions/orientations (e.g. AS4NETTXT's horizontal X / vertical Y pair)
+;; positions/orientations (e.g. the horizontal X / vertical Y pair of AS4NET's Label step)
 (defun AS4:add-text-rot (str pt layer height rotation)
   (entmakex (list
     (cons 0 "TEXT") (cons 8 layer) (cons 10 pt)
@@ -1517,7 +1747,9 @@
   (if (not (member layername *AS4:LABELED-LAYERS*))
     (progn
       (AS4:ensure-layer "as4_txt_ID")
-      (AS4:add-text (itoa idnum) pt "as4_txt_ID")
+      ;; ID and originfile let AS4REIMPORT find the label again
+      (AS4:add-xdata (AS4:add-text (itoa idnum) pt "as4_txt_ID")
+        (list (cons "ID" idnum) (cons "originfile" *AS4:CUR-ORIGIN*)))
       (setq *AS4:LABELED-LAYERS* (cons layername *AS4:LABELED-LAYERS*))
     )
   )
@@ -1739,8 +1971,8 @@
   )
 )
 
-;; Vertex marker: a unit circle (green), scaled at insertion time by
-;; AS4VERTEXRADIUS, carrying only an invisible POINT_ID attribute - no
+;; Vertex marker: a unit circle (green), scaled at insertion time by the
+;; vertex radius (AS4SETTINGS), carrying only an invisible POINT_ID attribute - no
 ;; visible LABEL, since vertex points are not meant to be individually
 ;; labelled in the drawing.
 (defun AS4:def-vertex ()
@@ -1752,7 +1984,7 @@
   )
 )
 
-;; inserts an AS4_Vertex block reference at pt, scaled to AS4VERTEXRADIUS,
+;; inserts an AS4_Vertex block reference at pt, scaled to the vertex radius,
 ;; with its POINT_ID attribute set - this is how a vertex marker gets a
 ;; "Name" in the Properties palette (only block references have one)
 (defun AS4:insert-vertex (pt layer pid / ins)
@@ -2177,6 +2409,7 @@
   ;; it converted - originfile then names that file, and the void file
   ;; is looked for next to it
   (setq originfile (if *AS4:ORIGINNAME* *AS4:ORIGINNAME* srcpath))
+  (setq *AS4:CUR-ORIGIN* originfile)
   (setq f (open srcpath "r"))
   (if (not f)
     (progn (princ "\nCould not open file.") (princ) (exit))
@@ -2313,7 +2546,7 @@
               ((= cat "point")
                 (cond
                   ((= shptype "91")
-                    (setq symlayer (AS4:point-layer *AS4:MODE-FIXED* layername (AS4:clean-id idnum idstring) "fixed_" "_fixed" "as4_fixed-points" "fixed" seq))
+                    (setq symlayer (AS4:point-layer *AS4:MODE-FIXED* layername idnum idstring code *AS4:TPL-FIXED* "fixed_" "_fixed" "as4_fixed-points" "fixed" seq))
                     (AS4:ensure-layer "as4_txt_fixed-points")
                     (setq ent (AS4:insert-symbol-labeled "AS4_Fixed" pt symlayer "as4_txt_fixed-points"
                                 (strcat "fix_" (itoa seq)) (car *AS4:TEXTCOLOR-FIXED*) (cdr *AS4:TEXTCOLOR-FIXED*) *AS4:TEXTSIZE-FIXED* pid
@@ -2323,7 +2556,7 @@
                                       (cons "ID_CODE" idcode) (cons "CODE_ID" codeid) (cons "ORIGINFILE" originfile))))
                   )
                   ((= shptype "51")
-                    (setq symlayer (AS4:point-layer *AS4:MODE-SAMPLES* layername (AS4:clean-id idnum idstring) "samples_" "_sample" "as4_samples" "sample" seq))
+                    (setq symlayer (AS4:point-layer *AS4:MODE-SAMPLES* layername idnum idstring code *AS4:TPL-SAMPLES* "samples_" "_sample" "as4_samples" "sample" seq))
                     (AS4:ensure-layer "as4_txt_samples")
                     (setq ent (AS4:insert-symbol-labeled "AS4_Sample" pt symlayer "as4_txt_samples"
                                 (strcat "sample_" (itoa seq)) (car *AS4:TEXTCOLOR-SAMPLE*) (cdr *AS4:TEXTCOLOR-SAMPLE*) *AS4:TEXTSIZE-SAMPLE* pid
@@ -2334,7 +2567,7 @@
                                       (cons "F_MA_S_ME" (AS4:material-method shptype container)))))
                   )
                   ((= shptype "71")
-                    (setq symlayer (AS4:point-layer *AS4:MODE-FINDS* layername (AS4:clean-id idnum idstring) "finds_" "_find" "as4_finds" "find" seq))
+                    (setq symlayer (AS4:point-layer *AS4:MODE-FINDS* layername idnum idstring code *AS4:TPL-FINDS* "finds_" "_find" "as4_finds" "find" seq))
                     (AS4:ensure-layer "as4_txt_finds")
                     (setq ent (AS4:insert-symbol-labeled "AS4_Find" pt symlayer "as4_txt_finds"
                                 (strcat "find_" (itoa seq)) (car *AS4:TEXTCOLOR-FIND*) (cdr *AS4:TEXTCOLOR-FIND*) *AS4:TEXTSIZE-FIND* pid
@@ -2345,7 +2578,7 @@
                                       (cons "F_MA_S_ME" (AS4:material-method shptype container)))))
                   )
                   ((= shptype "01")
-                    (setq symlayer (AS4:point-layer *AS4:MODE-HEIGHTS* layername (AS4:clean-id idnum idstring) "heights_" "_heights" "as4_heights" "height" seq))
+                    (setq symlayer (AS4:point-layer *AS4:MODE-HEIGHTS* layername idnum idstring code *AS4:TPL-HEIGHTS* "heights_" "_heights" "as4_heights" "height" seq))
                     (AS4:ensure-layer "as4_txt_heights")
                     (setq ent (AS4:insert-symbol-labeled-centered "AS4_Height" pt symlayer "as4_txt_heights"
                                 (rtos zv 2 2) (car *AS4:TEXTCOLOR-HEIGHT*) (cdr *AS4:TEXTCOLOR-HEIGHT*) *AS4:TEXTSIZE-HEIGHT* 0.05 pid
@@ -2355,7 +2588,7 @@
                                       (cons "ID_CODE" idcode) (cons "CODE_ID" codeid) (cons "ORIGINFILE" originfile))))
                   )
                   ((= shptype "81")
-                    (setq symlayer (AS4:point-layer *AS4:MODE-MARKERS* layername (AS4:clean-id idnum idstring) "3d-markers_" "_3D-marker" "as4_3d-markers" "3d-marker" seq))
+                    (setq symlayer (AS4:point-layer *AS4:MODE-MARKERS* layername idnum idstring code *AS4:TPL-MARKERS* "3d-markers_" "_3D-marker" "as4_3d-markers" "3d-marker" seq))
                     (AS4:ensure-layer "as4_txt_3d-markers")
                     (setq ent (AS4:insert-symbol-labeled "AS4_Marker3D" pt symlayer "as4_txt_3d-markers"
                                 (strcat (itoa idnum) "_" (itoa seq)) (car *AS4:TEXTCOLOR-MARKER3D*) (cdr *AS4:TEXTCOLOR-MARKER3D*) *AS4:TEXTSIZE-MARKER3D* pid
@@ -2404,7 +2637,7 @@
                   (cons "minH" (if (cadr elev) (cadr elev) zv))
                   (cons "diameter_cm" (* 200.0 radius))
                   (cons "originfile" originfile)))
-                (setq symlayer (AS4:point-layer *AS4:MODE-HEIGHTS* layername (AS4:clean-id idnum idstring) "heights_" "_heights" "as4_heights" "height" seq))
+                (setq symlayer (AS4:point-layer *AS4:MODE-HEIGHTS* layername idnum idstring code *AS4:TPL-HEIGHTS* "heights_" "_heights" "as4_heights" "height" seq))
                 (AS4:ensure-layer "as4_txt_heights")
                 (setq ent (AS4:insert-symbol-labeled-centered "AS4_Height" pt symlayer "as4_txt_heights"
                             (rtos zv 2 2) (car *AS4:TEXTCOLOR-HEIGHT*) (cdr *AS4:TEXTCOLOR-HEIGHT*) *AS4:TEXTSIZE-HEIGHT* 0.05 pid
@@ -2432,11 +2665,11 @@
                   (cons "code" code) (cons "shptype" shptype)
                   (cons "shptype_n" (AS4:shptype-name shptype))
                   (cons "point_prop" container) (cons "contin-nr" seq)
-                  (cons "point_ID" pid)))
+                  (cons "point_ID" pid) (cons "originfile" originfile)))
 
                 (if (= shptype "00")
                   (progn
-                    (setq symlayer (AS4:point-layer *AS4:MODE-SECTIONS* layername (AS4:clean-id idnum idstring) "sections_" "_section" "as4_section-nails" "section" seq))
+                    (setq symlayer (AS4:point-layer *AS4:MODE-SECTIONS* layername idnum idstring code *AS4:TPL-SECTIONS* "sections_" "_section" "as4_section-nails" "section" seq))
                     (AS4:ensure-layer "as4_txt_section-nails")
                     (setq pblk (AS4:insert-symbol-labeled "AS4_SectionNail" pt symlayer "as4_txt_section-nails"
                                  (strcat "sec_" (itoa idnum) "_" (itoa seq)) (car *AS4:TEXTCOLOR-SECTION*) (cdr *AS4:TEXTCOLOR-SECTION*) *AS4:TEXTSIZE-SECTION* pid
@@ -2611,7 +2844,234 @@
   ;; from this dialog an ArchSurv candidate, which matters more.
   (setq originfile (getfiled "Select ArchSurv text file" "" "csv;txt;asc" 4))
   (if originfile
-    (AS4:run-import originfile)
+    (AS4:run-import-undoable originfile)
+    (progn (princ "\nCancelled.") (princ))
+  )
+)
+
+;; AS4:run-import as one UNDO step: a single UNDO (Ctrl+Z) removes the
+;; imported objects and the layers the import created
+(defun AS4:run-import-undoable (path / cmdecho res)
+  (setq cmdecho (getvar "CMDECHO"))
+  (setvar "CMDECHO" 0)
+  (command "_.UNDO" "_BEGIN")
+  (setvar "CMDECHO" cmdecho)
+  (setq res (vl-catch-all-apply 'AS4:run-import (list path)))
+  (setvar "CMDECHO" 0)
+  (command "_.UNDO" "_END")
+  (setvar "CMDECHO" cmdecho)
+  (if (vl-catch-all-error-p res)
+    (progn (princ (strcat "\nAS4IMPORT: " (vl-catch-all-error-message res))) (princ))
+    res)
+)
+
+;; -----------------------------------------------------------------------
+;; AS4REIMPORT: import a corrected file again. Every object in the drawing
+;; whose Xdata originfile has the same file name (folder ignored, case
+;; ignored) is deleted, then the file is imported as by AS4IMPORT. Objects
+;; from other files stay, also on shared layers; only layers left empty
+;; are removed. Changes made by hand to the replaced objects are lost.
+;; If features of the drawing are missing in the file, one question is
+;; asked first; otherwise the objects are replaced without asking.
+;; -----------------------------------------------------------------------
+
+;; file name without its folder
+(defun AS4:file-name (path / i)
+  (setq i (strlen path))
+  (while (and (> i 0) (not (member (substr path i 1) '("/" "\\")))) (setq i (1- i)))
+  (substr path (1+ i))
+)
+
+;; feature IDs and points (pid x y) of a file, read as AS4:run-import
+;; reads it (void file applied)
+(defun AS4:reimport-file-data (srcpath originfile / f line parts voids ids pts parsed)
+  (setq voids (AS4:void-load originfile) ids '() pts '())
+  (if (setq f (open srcpath "r"))
+    (progn
+      (while (setq line (read-line f))
+        (setq line (AS4:rtrim line))
+        (if (> (strlen line) 0)
+          (if (member (AS4:ltrim line) voids)
+            (setq voids (AS4:remove-first (AS4:ltrim line) voids))
+            (progn
+              (setq parts (AS4:split-auto line))
+              (if (>= (length parts) 4)
+                (progn
+                  (setq pts (cons (list (AS4:rtrim (nth 0 parts)) (AS4:safe-atof (nth 1 parts))
+                                        (AS4:safe-atof (nth 2 parts))) pts))
+                  (if (and (not (AS4:station-id-p (AS4:rtrim (nth 0 parts))))
+                           (setq parsed (AS4:parse-id (AS4:rtrim (nth 0 parts))))
+                           (AS4:category (nth 2 parsed))
+                           (not (member (atoi (nth 0 parsed)) ids)))
+                    (setq ids (cons (atoi (nth 0 parsed)) ids)))
+                )
+              )
+            )
+          )
+        )
+      )
+      (close f)
+    )
+  )
+  (list ids pts)
+)
+
+;; true if two points lie within 0.5 mm of each other (in plan)
+(defun AS4:same-xy (a b)
+  (and (< (abs (- (car a) (car b))) 0.0005) (< (abs (- (cadr a) (cadr b))) 0.0005))
+)
+
+;; true if ip lies at one of pts / at a point (pid x y) with that pid
+(defun AS4:near-any (ip pts / hit p)
+  (foreach p pts (if (AS4:same-xy p ip) (setq hit T)))
+  hit
+)
+(defun AS4:near-pid (pid ip pts / hit p)
+  (foreach p pts (if (and (= (car p) pid) (AS4:same-xy (cdr p) ip)) (setq hit T)))
+  hit
+)
+
+;; the vertex points of a POLYLINE
+(defun AS4:pline-points (ent / e d out)
+  (setq out '() e (entnext ent))
+  (while (and e (= (cdr (assoc 0 (setq d (entget e)))) "VERTEX"))
+    (setq out (cons (cdr (assoc 10 d)) out) e (entnext e))
+  )
+  out
+)
+
+;; deletes the objects of one originfile and imports srcpath again.
+;; originname = the survey file when AS4RAW converted it (else nil)
+(defun AS4:reimport (srcpath originname / originfile oname data newids newpts ss i ent d typ of id
+                     ents ids otherids otherpts missing kw layers lay plpts n nleg pid ip cmdecho gone)
+  (setq originfile (if originname originname srcpath)
+        oname (strcase (AS4:file-name originfile)))
+  (setq data (AS4:reimport-file-data srcpath originfile)
+        newids (car data) newpts (cadr data))
+  ;; objects of this file, and the IDs used by other files
+  (setq ents '() ids '() otherids '() otherpts '())
+  (if (setq ss (ssget "X" (list (cons 0 "INSERT,POLYLINE,POINT,TEXT"))))
+    (progn
+      (setq i 0)
+      (while (< i (sslength ss))
+        (setq ent (ssname ss i))
+        (if (setq of (AS4:xdata-get ent "originfile"))
+          (progn
+            (setq id (AS4:xdata-get ent "ID"))
+            (if (= (strcase (AS4:file-name of)) oname)
+              (progn
+                (setq ents (cons ent ents))
+                (if (and id (not (member (atoi id) ids))) (setq ids (cons (atoi id) ids))))
+              (progn
+                (if (and id (not (member (atoi id) otherids))) (setq otherids (cons (atoi id) otherids)))
+                (if (= (cdr (assoc 0 (entget ent))) "POLYLINE")
+                  (setq otherpts (append (AS4:pline-points ent) otherpts))))
+            )
+          )
+        )
+        (setq i (1+ i))
+      )
+    )
+  )
+  (cond
+    ((not ents)
+      (princ (strcat "\nNo objects from " (AS4:file-name originfile) " in this drawing - nothing replaced."
+                     " New data: AS4IMPORT."
+                     (if originname "" " Survey files converted by AS4RAW: run AS4RAW, Output Reimport.")))
+    )
+    (T
+      (setq missing '())
+      (foreach id (reverse ids) (if (not (member id newids)) (setq missing (cons id missing))))
+      (setq kw "Yes")
+      (if missing
+        (progn
+          (setq missing (reverse missing))
+          (princ (strcat "\nWarning: " (itoa (length missing)) " feature(s) of " (AS4:file-name originfile)
+                         " in the drawing are missing in the new file: "
+                         (AS4:join-strings (mapcar 'itoa (AS4:tbl-firstn missing 10)) ", ")
+                         (if (> (length missing) 10) " ..." "")
+                         " - they would be deleted."))
+          (initget "Yes No Y N")
+          (setq kw (AS4:norm-yn (getkword "\nReimport anyway? [Yes/No] <No>: ")))
+          (if (not kw) (setq kw "No"))
+        )
+      )
+      (if (/= kw "Yes")
+        (princ "\nCancelled - nothing changed.")
+        (progn
+          (command "_.UNDO" "_BEGIN")
+          ;; delete, remembering the layers and the line vertices
+          (setq layers '() plpts '() n 0)
+          (foreach ent ents
+            (setq d (entget ent) lay (cdr (assoc 8 d)))
+            (if (not (member lay layers)) (setq layers (cons lay layers)))
+            (if (= (cdr (assoc 0 d)) "POLYLINE") (setq plpts (append (AS4:pline-points ent) plpts)))
+            (entdel ent)
+            (setq n (1+ n))
+          )
+          ;; drawings imported before vertex markers and ID labels carried
+          ;; originfile: vertex markers at a vertex of a deleted line (or
+          ;; with a point_ID and position of the file) unless a line of
+          ;; another file also has a vertex there, and ID labels whose ID no
+          ;; other file uses
+          (setq nleg 0)
+          (if (setq ss (ssget "X" (list (cons 0 "INSERT,TEXT") (cons 8 "as4_vertices,as4_txt_ID"))))
+            (progn
+              (setq i 0)
+              (while (< i (sslength ss))
+                (setq ent (ssname ss i) d (entget ent) typ (cdr (assoc 0 d)))
+                (if (not (AS4:xdata-get ent "originfile"))
+                  (cond
+                    ((and (= typ "INSERT") (= (cdr (assoc 2 d)) "AS4_Vertex"))
+                      (setq ip (cdr (assoc 10 d)) pid (AS4:xdata-get ent "point_ID"))
+                      (if (and (or (AS4:near-any ip plpts) (AS4:near-pid pid ip newpts))
+                               (not (AS4:near-any ip otherpts)))
+                        (progn (entdel ent) (setq nleg (1+ nleg)))))
+                    ((and (= typ "TEXT") (AS4:all-digits (cdr (assoc 1 d)))
+                          (member (atoi (cdr (assoc 1 d))) ids)
+                          (not (member (atoi (cdr (assoc 1 d))) otherids)))
+                      (entdel ent) (setq nleg (1+ nleg)))
+                  )
+                )
+                (setq i (1+ i))
+              )
+            )
+          )
+          (setq *AS4:ORIGINNAME* originname)
+          (AS4:run-import srcpath)
+          (setq *AS4:ORIGINNAME* nil)
+          ;; remove the layers that are empty now
+          (setq cmdecho (getvar "CMDECHO") gone 0)
+          (setvar "CMDECHO" 0)
+          (foreach lay layers
+            (if (and (tblsearch "LAYER" lay)
+                     (not (ssget "X" (list (cons 8 (AS4:wc-escape lay)))))
+                     (/= (strcase lay) (strcase (getvar "CLAYER")))
+                     (/= lay "0"))
+              (progn
+                (vl-catch-all-apply '(lambda () (command "_.-PURGE" "_LA" (AS4:wc-escape lay) "_N")) nil)
+                (if (not (tblsearch "LAYER" lay)) (setq gone (1+ gone)))
+              )
+            )
+          )
+          (setvar "CMDECHO" cmdecho)
+          (command "_.UNDO" "_END")
+          (princ (strcat "\nAS4REIMPORT: replaced " (itoa (+ n nleg)) " object(s) from " (AS4:file-name originfile)
+                         " (" (itoa (length ids)) " feature(s) before, " (itoa (length newids)) " now)"
+                         (if (> gone 0) (strcat ", " (itoa gone) " emptied layer(s) removed") "")
+                         ". UNDO reverts the whole reimport."))
+        )
+      )
+    )
+  )
+  (princ)
+)
+
+(defun c:AS4REIMPORT ( / src)
+  (setq *AS4:ORIGINNAME* nil)
+  (setq src (getfiled "Select the corrected ArchSurv text file" "" "csv;txt;asc" 4))
+  (if src
+    (AS4:reimport src nil)
     (progn (princ "\nCancelled.") (princ))
   )
 )
@@ -3230,10 +3690,8 @@
   (princ)
 )
 
-;; internal name/code/Xdata search - was the standalone command
-;; AS4SELECT, renamed alongside the new AS4SELECTLAYER so the two
-;; search kinds (by ID/code vs. by layer name) are named distinctly
-;; rather than one plain AS4SELECT meaning only one of them
+;; AS4SELECTXDATA: search by ID/code (Xdata and block attributes);
+;; AS4SELECTLAYER searches by layer name instead
 (defun c:AS4SELECTXDATA ( / inp ic id code crit idlist codelist result found bbox ss ss2 e i n cur)
   (setq inp (AS4:pick-or-text "\nClick an object (its ID), Enter = current layer, or ID(s)/code(s), comma-separated (e.g. 40 or 4,12,VF,FUND): "))
   (cond
@@ -3348,9 +3806,121 @@
 )
 
 ;; =========================================================================
-;; AS4NET / AS4NETTXT: a reference survey grid (crosses at round
-;; coordinates, e.g. every 10 m) over a picked window, and a label
-;; command to write X/Y text next to any selected points.
+;; AS4XDATA: shows the AS4 data of clicked objects on the command line.
+;; Lines and polygons keep their data only as Xdata, which the Properties
+;; palette never shows. Read-only: nothing in the drawing is changed.
+;; =========================================================================
+
+(defun AS4:xdata-xyz (p)
+  (strcat "X " (rtos (car p) 2 3) "  Y " (rtos (cadr p) 2 3) "  Z " (rtos (caddr p) 2 3))
+)
+
+(defun AS4:xdata-short (s)
+  (if (> (strlen s) 40) (strcat (substr s 1 40) "...") s)
+)
+
+;; one line describing the object: kind, vertices or position, layer
+(defun AS4:xdata-kind (ed / typ flags n e)
+  (setq typ (cdr (assoc 0 ed)))
+  (strcat
+    (cond
+      ((= typ "POLYLINE")
+        (setq flags (cdr (assoc 70 ed)) n 0 e (entnext (cdr (assoc -1 ed))))
+        (while (and e (= (cdr (assoc 0 (entget e))) "VERTEX"))
+          (setq n (1+ n) e (entnext e)))
+        (strcat (if (= 8 (logand flags 8)) "3D polyline" "Polyline")
+                (if (= 1 (logand flags 1)) ", closed, " ", open, ")
+                (itoa n) " vertices"))
+      ((= typ "LWPOLYLINE")
+        (strcat "Polyline" (if (= 1 (logand (cdr (assoc 70 ed)) 1)) ", closed, " ", open, ")
+                (itoa (cdr (assoc 90 ed))) " vertices"))
+      ((= typ "INSERT")
+        (strcat "Block " (cdr (assoc 2 ed)) " at " (AS4:xdata-xyz (cdr (assoc 10 ed)))))
+      ((member typ (list "TEXT" "MTEXT"))
+        (strcat "Text \"" (AS4:xdata-short (cdr (assoc 1 ed))) "\""))
+      (T (strcat (substr typ 1 1) (strcase (substr typ 2) T)))
+    )
+    ", layer " (cdr (assoc 8 ed))
+  )
+)
+
+;; one Xdata value as text: AS4's key=value strings as "key: value";
+;; the brackets that group Xdata lists are skipped (nil)
+(defun AS4:xdata-value (kv / v eq)
+  (setq v (cdr kv))
+  (cond
+    ((= (car kv) 1002) nil)
+    ((= (type v) 'STR)
+      (setq eq (vl-string-search "=" v))
+      (if eq (strcat (substr v 1 eq) ": " (substr v (+ eq 2))) v))
+    (T (vl-princ-to-string v))
+  )
+)
+
+;; prints everything AS4 knows about one object
+(defun AS4:xdata-show (ent / ed xd apps app n s e a)
+  (setq ed (entget ent (list "*")) n 0)
+  (princ (strcat "\n" (AS4:xdata-kind ed)))
+  (setq xd (cdr (assoc -3 ed)))
+  ;; AS4QGIS first, then the Xdata of any other application, under its name
+  (setq apps (append (vl-remove-if-not '(lambda (a) (= (car a) "AS4QGIS")) xd)
+                     (vl-remove-if '(lambda (a) (= (car a) "AS4QGIS")) xd)))
+  (foreach app apps
+    (if (/= (car app) "AS4QGIS") (princ (strcat "\n  [" (car app) "]")))
+    (foreach a (cdr app)
+      (if (setq s (AS4:xdata-value a))
+        (progn (princ (strcat "\n  " s)) (setq n (1+ n))))
+    )
+  )
+  ;; block attributes only where there is no AS4 Xdata - on AS4 symbols
+  ;; they repeat it
+  (if (and (= (cdr (assoc 0 ed)) "INSERT") (not (assoc "AS4QGIS" xd)))
+    (progn
+      (setq e (entnext ent))
+      (while (and e (= (cdr (assoc 0 (setq a (entget e)))) "ATTRIB"))
+        (princ (strcat "\n  " (cdr (assoc 2 a)) ": " (cdr (assoc 1 a))))
+        (setq n (1+ n) e (entnext e))
+      )
+    )
+  )
+  (if (= n 0)
+    (princ (strcat "\n  No AS4 data."
+      (if (= (cdr (assoc 0 ed)) "POLYLINE")
+        " AS4TAGFROMLAYER gives lines drawn by hand an ID and code from their layer name."
+        "")))
+  )
+)
+
+(defun c:AS4XDATA ( / ss i n sel done)
+  ;; objects selected before the command: the first 5 are listed
+  (setq ss (ssget "_I"))
+  (if ss
+    (progn
+      (setq n (sslength ss) i 0)
+      (while (< i (min n 5))
+        (AS4:xdata-show (ssname ss i))
+        (setq i (1+ i))
+      )
+      (if (> n 5) (princ (strcat "\n" (itoa (- n 5)) " more selected object(s) not listed - click them one by one.")))
+      (sssetfirst nil nil)
+    )
+  )
+  (while (not done)
+    (setvar "ERRNO" 0)
+    (setq sel (entsel "\nClick an object to show its AS4 data (Enter to finish): "))
+    (cond
+      (sel (AS4:xdata-show (car sel)))
+      ((= (getvar "ERRNO") 7) (princ "\nNothing there - try again."))
+      (T (setq done T))
+    )
+  )
+  (princ)
+)
+
+;; =========================================================================
+;; AS4NET: a reference survey grid (crosses at round coordinates, e.g.
+;; every 10 m) over a picked window, and a Label step to write X/Y text
+;; next to any selected points.
 ;; =========================================================================
 
 ;; true mathematical floor of a real number, as an integer
@@ -3448,7 +4018,7 @@
   (princ)
 )
 
-;; the representative coordinate of a generic entity (for AS4NETTXT)
+;; the representative coordinate of a generic entity (for AS4NET's Label step)
 (defun AS4:entity-point (ent / etype edata)
   (setq edata (entget ent))
   (setq etype (cdr (assoc 0 edata)))
@@ -4010,7 +4580,7 @@
 ;;
 ;; Nothing in the table layout is hard-coded: column names, count and
 ;; meaning come from the file's header; the key column is chosen by the
-;; user. Links are stored next to the drawing in as4cad_tables.dat.
+;; user. Links are stored next to the drawing in as4cad_settings.dat.
 ;; =========================================================================
 
 ;; ---- small helpers ------------------------------------------------------
@@ -4374,10 +4944,7 @@
 )
 
 ;; ---- link storage (next to the drawing) -------------------------------------
-(defun AS4:tbl-file ( / d)
-  (setq d (getvar "DWGPREFIX"))
-  (if (and d (> (strlen d) 0)) (strcat d "as4cad_tables.dat") nil)
-)
+(defun AS4:tbl-file () (AS4:settings-path))
 
 (defun AS4:tbl-slash (s / out i ch)
   (setq out "" i 1)
@@ -4406,42 +4973,21 @@
     (strcat d p))
 )
 
-;; a link = (csvpath keycolumn-name layer-template table-template)
-(defun AS4:tbl-links-load ( / path f line parts out)
-  (setq out '() path (AS4:tbl-file))
-  (if (and path (findfile path))
-    (progn
-      (setq f (open path "r"))
-      (if f
-        (progn
-          (while (setq line (read-line f))
-            (setq parts (AS4:split line (chr 9)))
-            (if (and (= (car parts) "LINK") (>= (length parts) 5))
-              (setq out (cons (list (nth 1 parts) (nth 2 parts) (AS4:tbl-strip-braces (nth 3 parts)) (AS4:tbl-strip-braces (nth 4 parts))) out)))
-          )
-          (close f)
-        )
-      )
-    )
-  )
+;; a link = (csvpath keycolumn-name layer-template table-template), stored
+;; as TABLE-LINK lines in the settings file
+(defun AS4:tbl-links-load ( / line parts out)
+  (setq out '())
+  (foreach line (AS4:store-or-old (AS4:tbl-file) "TABLE-LINK" (AS4:old-file "as4cad_tables.dat" nil) "TABLE-")
+    (setq parts (AS4:split line (chr 9)))
+    (if (and (= (car parts) "TABLE-LINK") (>= (length parts) 5))
+      (setq out (cons (list (nth 1 parts) (nth 2 parts) (AS4:tbl-strip-braces (nth 3 parts)) (AS4:tbl-strip-braces (nth 4 parts))) out))))
   (reverse out)
 )
 
-(defun AS4:tbl-links-save (links / path f l)
-  (setq path (AS4:tbl-file))
-  (if path
-    (progn
-      (setq f (open path "w"))
-      (if f
-        (progn
-          (foreach l links
-            (write-line (strcat "LINK" (chr 9) (nth 0 l) (chr 9) (nth 1 l) (chr 9) (nth 2 l) (chr 9) (nth 3 l)) f))
-          (close f)
-          T
-        )
-      )
-    )
-  )
+(defun AS4:tbl-links-save (links / l)
+  (if (AS4:store-write (AS4:tbl-file) "TABLE-LINK"
+        (mapcar '(lambda (l) (strcat "TABLE-LINK" (chr 9) (nth 0 l) (chr 9) (nth 1 l) (chr 9) (nth 2 l) (chr 9) (nth 3 l))) links))
+    (progn (AS4:store-drop-old (AS4:old-file "as4cad_tables.dat" nil)) T))
 )
 
 ;; ---- opening a linked table ---------------------------------------------------
@@ -4744,44 +5290,25 @@
 ;; ---- remembered defaults (key column + templates) ---------------------------
 ;; stored next to the drawing AND in the home directory, so the next Link
 ;; (also after Unlink, or in another project) starts from the last choices
-(defun AS4:tbl-defaults-paths ( / d h)
-  (setq d (getvar "DWGPREFIX") h (AS4:home-dir))
-  (list (if (and d (> (strlen d) 0)) (strcat d "as4cad_tabledefaults.dat") nil)
-        (if h (strcat h ".as4cad_tabledefaults.dat") nil))
-)
-
-(defun AS4:tbl-defaults-load ( / p f line parts res)
-  (setq res nil)
-  (foreach p (AS4:tbl-defaults-paths)
-    (if (and p (not res) (findfile p))
+;; the last key column and templates: TABLE-DEFAULT line in the settings
+;; file next to the drawing and in the home folder
+(defun AS4:tbl-defaults-load ( / pr line parts res)
+  (foreach pr (list (list (AS4:settings-path) (AS4:old-file "as4cad_tabledefaults.dat" nil))
+                    (list (AS4:settings-global-path) (AS4:old-file "as4cad_tabledefaults.dat" T)))
+    (if (and (not res) (setq line (car (AS4:store-or-old (car pr) "TABLE-DEFAULT" (cadr pr) "TABLE-"))))
       (progn
-        (setq f (open p "r"))
-        (if f
-          (progn
-            (setq line (read-line f))
-            (close f)
-            (if line
-              (progn
-                (setq parts (AS4:split line (chr 9)))
-                (if (and (= (car parts) "DEFAULT") (>= (length parts) 4))
-                  (setq res (list (nth 1 parts) (AS4:tbl-strip-braces (nth 2 parts)) (AS4:tbl-strip-braces (nth 3 parts)))))))
-          )
-        )
-      )
-    )
-  )
+        (setq parts (AS4:split line (chr 9)))
+        (if (and (= (car parts) "TABLE-DEFAULT") (>= (length parts) 4))
+          (setq res (list (nth 1 parts) (AS4:tbl-strip-braces (nth 2 parts)) (AS4:tbl-strip-braces (nth 3 parts))))))))
   res
 )
 
-(defun AS4:tbl-defaults-save (key ltpl ttpl / p f)
-  (foreach p (AS4:tbl-defaults-paths)
-    (if p
-      (progn
-        (setq f (open p "w"))
-        (if f
-          (progn
-            (write-line (strcat "DEFAULT" (chr 9) key (chr 9) ltpl (chr 9) ttpl) f)
-            (close f))))))
+(defun AS4:tbl-defaults-save (key ltpl ttpl / pr)
+  (foreach pr (list (list (AS4:settings-path) (AS4:old-file "as4cad_tabledefaults.dat" nil))
+                    (list (AS4:settings-global-path) (AS4:old-file "as4cad_tabledefaults.dat" T)))
+    (if (AS4:store-write (car pr) "TABLE-DEFAULT"
+          (list (strcat "TABLE-DEFAULT" (chr 9) key (chr 9) ltpl (chr 9) ttpl)))
+      (AS4:store-drop-old (cadr pr))))
 )
 
 ;; ---- Link ---------------------------------------------------------------------
@@ -4856,7 +5383,7 @@
                   (setq links (cons l links))))
               (setq links (reverse (cons newl links)))
               (if (AS4:tbl-links-save links)
-                (princ "\nLink saved next to the drawing (as4cad_tables.dat).")
+                (princ "\nLink saved next to the drawing (as4cad_settings.dat).")
                 (princ "\nNote: the drawing has not been saved yet - the link could not be stored. Save the drawing and run Link again."))
               (AS4:tbl-defaults-save keyname ltpl ttpl)
               (AS4:tbl-report newl nil)
@@ -5039,62 +5566,38 @@
 )
 
 ;; ---- original layer state (so Isolate can always be undone) ------------------------
-(defun AS4:tbl-state-file ( / d)
-  (setq d (getvar "DWGPREFIX"))
-  (if (and d (> (strlen d) 0)) (strcat d "as4cad_tablestate.dat") nil)
+;; TABLE-STATE lines in the settings file: TABLE-STATE-C = the original
+;; current layer, TABLE-STATE-L = name, color, on, true color of a layer
+(defun AS4:tbl-state-lines ()
+  (AS4:store-or-old (AS4:tbl-file) "TABLE-STATE-" (AS4:old-file "as4cad_tablestate.dat" nil) "TABLE-STATE-")
 )
 
 ;; entries: (name aci on tc)
-(defun AS4:tbl-state-load ( / path f line parts out)
-  (setq out '() path (AS4:tbl-state-file))
-  (if (and path (findfile path))
-    (progn
-      (setq f (open path "r"))
-      (if f
-        (progn
-          (while (setq line (read-line f))
-            (setq parts (AS4:split line (chr 9)))
-            (if (and (= (car parts) "L") (>= (length parts) 5))
-              (setq out (cons (list (nth 1 parts) (atoi (nth 2 parts)) (= (nth 3 parts) "1")
-                                    (if (= (nth 4 parts) "-") nil (atoi (nth 4 parts)))) out)))
-          )
-          (close f)
-        )
-      )
-    )
-  )
+(defun AS4:tbl-state-load ( / line parts out)
+  (setq out '())
+  (foreach line (AS4:tbl-state-lines)
+    (setq parts (AS4:split line (chr 9)))
+    (if (and (= (car parts) "TABLE-STATE-L") (>= (length parts) 5))
+      (setq out (cons (list (nth 1 parts) (atoi (nth 2 parts)) (= (nth 3 parts) "1")
+                            (if (= (nth 4 parts) "-") nil (atoi (nth 4 parts)))) out))))
   (reverse out)
 )
 
-(defun AS4:tbl-state-clayer ( / path f line parts out)
-  (setq out nil path (AS4:tbl-state-file))
-  (if (and path (findfile path))
-    (progn
-      (setq f (open path "r"))
-      (if f
-        (progn
-          (while (setq line (read-line f))
-            (setq parts (AS4:split line (chr 9)))
-            (if (and (= (car parts) "C") (>= (length parts) 2)) (setq out (nth 1 parts))))
-          (close f)))))
+(defun AS4:tbl-state-clayer ( / line parts out)
+  (foreach line (AS4:tbl-state-lines)
+    (setq parts (AS4:split line (chr 9)))
+    (if (and (= (car parts) "TABLE-STATE-C") (>= (length parts) 2)) (setq out (nth 1 parts))))
   out
 )
 
-(defun AS4:tbl-state-write (entries clayer / path f e)
-  (setq path (AS4:tbl-state-file))
-  (if path
-    (if (and (not entries) (not clayer))
-      (if (findfile path) (vl-file-delete path))
-      (progn
-        (setq f (open path "w"))
-        (if f
-          (progn
-            (if clayer (write-line (strcat "C" (chr 9) clayer) f))
-            (foreach e entries
-              (write-line (strcat "L" (chr 9) (nth 0 e) (chr 9) (itoa (nth 1 e)) (chr 9)
-                                  (if (nth 2 e) "1" "0") (chr 9) (if (nth 3 e) (itoa (nth 3 e)) "-")) f))
-            (close f)))))
-  )
+(defun AS4:tbl-state-write (entries clayer / e)
+  (if (AS4:store-write (AS4:tbl-file) "TABLE-STATE-"
+        (append
+          (if clayer (list (strcat "TABLE-STATE-C" (chr 9) clayer)))
+          (mapcar '(lambda (e) (strcat "TABLE-STATE-L" (chr 9) (nth 0 e) (chr 9) (itoa (nth 1 e)) (chr 9)
+                                       (if (nth 2 e) "1" "0") (chr 9) (if (nth 3 e) (itoa (nth 3 e)) "-")))
+                  entries)))
+    (AS4:store-drop-old (AS4:old-file "as4cad_tablestate.dat" nil)))
 )
 
 (defun AS4:tbl-layer-get (nm / e d c)
@@ -5120,8 +5623,7 @@
 )
 
 ;; ops = list of (layername new-aci-or-nil "on"/"off"/nil true-color-or-nil);
-;; remembers the first-seen original of each layer in
-;; as4cad_tablestate.dat. newclayer = a layer to make current first (the
+;; remembers the first-seen original of each layer in the settings file. newclayer = a layer to make current first (the
 ;; original current layer is remembered too), or nil.
 (defun AS4:tbl-layer-apply2 (ops newclayer / st op nm cur on cl)
   (setq st (AS4:tbl-state-load) cl (AS4:tbl-state-clayer))
@@ -5854,6 +6356,1207 @@
 )
 
 ;; =========================================================================
+;; AS4OPTIHATCH: hatches for features drawn as a mix of open and closed
+;; lines (AutoCAD's HATCH needs closed boundaries). Port of the QGIS script
+;; Feature Outlines from Lines 1.1.0 (l453rp0mm35, MIT).
+;;   1. Select the lines to hatch (lines, polylines, 3D polylines, arcs,
+;;      circles) - by clicking, or before the command, e.g. with
+;;      AS4SELECTXDATA or AS4SELECTLAYER. All selected lines give one hatch.
+;;   2. The settings of the last run are shown in one line. Enter creates
+;;      the hatch; Settings changes the values first.
+;;   The settings are kept in as4cad_settings.dat - next to the drawing, and
+;;   in the home folder as the starting point for other drawings - in lines
+;;   starting with OH-. They are not part of AS4SETTINGS; the Settings menu
+;;   of AS4OPTIHATCH has its own Reset.
+;; Method
+;;   1. The selected lines are split at every intersection.
+;;   2. Every free line end is bridged to the nearest other free line end,
+;;      or to the nearest point on another line, if it is closer than the
+;;      gap tolerance. Only line ends are bridged - parallel lines are never
+;;      glued together, so free areas with a narrow opening stay open.
+;;   3. All closed areas are united: the hatch follows the outer outline,
+;;      areas inside it are part of it.
+;;   4. Line groups without a closed outline are skipped, or wrapped by a
+;;      convex or concave hull (setting Fallback).
+;;   5. Tiny or thin areas (slivers) are discarded (settings Area, Width).
+;;   6. Height (setting Z): a hatch is always flat - it lies at 0, at the
+;;      mean, lowest or highest height of its outline, or at a height
+;;      entered (Value).
+;;   Layer (setting Layer, Hatchlayer): if all selected lines lie on one
+;;   layer, the hatch goes to that layer + _hatch (193 -> 193_hatch). If
+;;   they lie on several layers, the name is asked for; the suggestion
+;;   follows the layer structure (AS4SETTINGS > Layerstructure) and lists
+;;   every feature ID: 193+194+201_hatch, 202616_193+194_hatch.
+;;   The hatch carries Xdata of its own (APPID AS4OPTIHATCH: ID, area), so
+;;   AS4REIMPORT does not delete it and AS4SELECTXDATA does not find it.
+;; =========================================================================
+(setq *AS4OH:EPS* 1e-6)          ; geometric precision in drawing units
+
+;; ---------------------------------------------------------------------------
+;; settings
+;; ---------------------------------------------------------------------------
+(defun AS4OH:defaults ()
+  (setq *AS4OH:TOL* 0.05        *AS4OH:FALLBACK* "Skip"
+        *AS4OH:CONC* 0.3        *AS4OH:ZMODE* "Zero"     *AS4OH:ZVALUE* 0.0
+        *AS4OH:MINAREA* 0.0001  *AS4OH:MINWIDTH* 0.01
+        *AS4OH:OUTPUT* "Hatch"  *AS4OH:PATTERN* "Solid"
+        *AS4OH:ANGLE* 45.0      *AS4OH:SPACING* 0.05
+        *AS4OH:LAYER* "Hatchlayer" *AS4OH:SELFCLOSE* "Yes")
+)
+
+;; number as text without trailing zeros (independent of DIMZIN)
+(defun AS4OH:fmt (v / s)
+  (setq s (rtos v 2 6))
+  (if (vl-string-search "." s)
+    (progn
+      (while (= (substr s (strlen s) 1) "0") (setq s (substr s 1 (1- (strlen s)))))
+      (if (= (substr s (strlen s) 1) ".") (setq s (substr s 1 (1- (strlen s)))))
+    )
+  )
+  (cond ((= (substr s 1 1) ".") (strcat "0" s))
+        ((= (substr s 1 2) "-.") (strcat "-0" (substr s 2)))
+        (T s))
+)
+
+(defun AS4OH:setting-lines ()
+  (list
+    (strcat "OH-TOL=" (AS4OH:fmt *AS4OH:TOL*))
+    (strcat "OH-FALLBACK=" *AS4OH:FALLBACK*)
+    (strcat "OH-CONC=" (AS4OH:fmt *AS4OH:CONC*))
+    (strcat "OH-ZMODE=" *AS4OH:ZMODE*)
+    (strcat "OH-ZVALUE=" (AS4OH:fmt *AS4OH:ZVALUE*))
+    (strcat "OH-MINAREA=" (AS4OH:fmt *AS4OH:MINAREA*))
+    (strcat "OH-MINWIDTH=" (AS4OH:fmt *AS4OH:MINWIDTH*))
+    (strcat "OH-OUTPUT=" *AS4OH:OUTPUT*)
+    (strcat "OH-PATTERN=" *AS4OH:PATTERN*)
+    (strcat "OH-ANGLE=" (AS4OH:fmt *AS4OH:ANGLE*))
+    (strcat "OH-SPACING=" (AS4OH:fmt *AS4OH:SPACING*))
+    (strcat "OH-LAYER=" *AS4OH:LAYER*)
+    (strcat "OH-SELFCLOSE=" *AS4OH:SELFCLOSE*)
+  )
+)
+
+(defun AS4OH:apply-setting (key val / n)
+  (setq n (atof val))
+  (cond
+    ((= key "TOL")       (if (>= n 0.0) (setq *AS4OH:TOL* n)))
+    ((= key "CONC")      (if (<= 0.0 n 1.0) (setq *AS4OH:CONC* n)))
+    ((= key "ZVALUE")    (setq *AS4OH:ZVALUE* n))
+    ((= key "MINAREA")   (if (>= n 0.0) (setq *AS4OH:MINAREA* n)))
+    ((= key "MINWIDTH")  (if (>= n 0.0) (setq *AS4OH:MINWIDTH* n)))
+    ((= key "ANGLE")     (setq *AS4OH:ANGLE* n))
+    ((= key "SPACING")   (if (> n 0.0) (setq *AS4OH:SPACING* n)))
+    ((= key "FALLBACK")  (if (member val '("Skip" "Convex" "Concave")) (setq *AS4OH:FALLBACK* val)))
+    ((= key "ZMODE")     (if (member val '("Zero" "Mean" "Lowest" "Highest" "Value")) (setq *AS4OH:ZMODE* val)))
+    ((= key "OUTPUT")    (if (member val '("Hatch" "Outline" "Both")) (setq *AS4OH:OUTPUT* val)))
+    ((= key "PATTERN")   (if (member val '("Solid" "Lines")) (setq *AS4OH:PATTERN* val)))
+    ((= key "LAYER")     (if (member val '("Same" "Hatchlayer" "Current")) (setq *AS4OH:LAYER* val)))
+    ((= key "SELFCLOSE") (if (member val '("Yes" "No")) (setq *AS4OH:SELFCLOSE* val)))
+  )
+)
+
+;; the OH- lines of AS4CAD's settings file (AS4:store-read)
+(defun AS4OH:load-from (path / line eq)
+  (foreach line (AS4:store-read path "OH-")
+    (if (setq eq (vl-string-search "=" line))
+      (AS4OH:apply-setting (substr line 4 (- eq 3)) (substr line (+ eq 2)))))
+)
+
+
+(defun AS4OH:load-settings ()
+  (AS4OH:defaults)
+  (AS4OH:load-from (AS4:settings-global-path))
+  (AS4OH:load-from (AS4:settings-path))
+)
+
+;; rewrites the OH- lines, every other line of the file stays
+(defun AS4OH:save-settings ()
+  (AS4:store-write (AS4:settings-path) "OH-" (AS4OH:setting-lines))
+  (AS4:store-write (AS4:settings-global-path) "OH-" (AS4OH:setting-lines))
+)
+
+
+(defun AS4OH:settings-text ()
+  (strcat
+    "Tol " (AS4OH:fmt *AS4OH:TOL*)
+    " | Fallback " *AS4OH:FALLBACK*
+    (if (= *AS4OH:FALLBACK* "Concave") (strcat " " (AS4OH:fmt *AS4OH:CONC*)) "")
+    " | Z " *AS4OH:ZMODE* (if (= *AS4OH:ZMODE* "Value") (strcat " " (AS4OH:fmt *AS4OH:ZVALUE*)) "")
+    " | Output " *AS4OH:OUTPUT*
+    (cond ((= *AS4OH:OUTPUT* "Outline") "")
+          ((= *AS4OH:PATTERN* "Solid") " solid")
+          (T (strcat " lines " (AS4OH:fmt *AS4OH:ANGLE*) " deg, " (AS4OH:fmt *AS4OH:SPACING*))))
+    " | Layer " *AS4OH:LAYER*
+    " | Area " (AS4OH:fmt *AS4OH:MINAREA*)
+    " | Width " (AS4OH:fmt *AS4OH:MINWIDTH*)
+    " | Selfclose " *AS4OH:SELFCLOSE*)
+)
+
+;; "A B C" -> "A/B/C"
+(defun AS4OH:slashes (s / out i ch)
+  (setq out "" i 1)
+  (while (<= i (strlen s))
+    (setq ch (substr s i 1) out (strcat out (if (= ch " ") "/" ch)) i (1+ i)))
+  out
+)
+
+;; one keyword question; Enter keeps the current value
+(defun AS4OH:ask-kw (msg opts cur / kw)
+  (initget opts)
+  (setq kw (getkword (strcat "\n" msg " [" (AS4OH:slashes opts) "] <" cur ">: ")))
+  (if kw kw cur)
+)
+
+;; one number (dist T: may also be picked as two points); Enter keeps it
+(defun AS4OH:ask-num (msg cur dist neg / v)
+  (if (not neg) (initget 4))
+  (setq v (if dist
+            (getdist (strcat "\n" msg " <" (AS4OH:fmt cur) ">: "))
+            (getreal (strcat "\n" msg " <" (AS4OH:fmt cur) ">: "))))
+  (if v (float v) cur)
+)
+
+(defun AS4OH:settings-menu ( / kw v)
+  (setq kw "")
+  (while kw
+    (princ (strcat "\n" (AS4OH:settings-text)))
+    (initget "Tol Fallback Z Output Pattern Layer Area Width Selfclose Reset Done")
+    (setq kw (getkword "\nChange [Tol/Fallback/Z/Output/Pattern/Layer/Area/Width/Selfclose/Reset/Done] <Done>: "))
+    (cond
+      ((or (null kw) (= kw "Done")) (setq kw nil))
+      ((= kw "Reset")
+        (AS4OH:defaults)
+        (princ "\n  All values are back at their defaults."))
+      ((= kw "Tol")
+        (princ "\n  A free line end closer than this to another line or line end is joined to it; larger gaps stay open.")
+        (setq *AS4OH:TOL* (AS4OH:ask-num "Gap tolerance" *AS4OH:TOL* T nil)))
+      ((= kw "Fallback")
+        (princ "\n  Lines that stay open even with the gap tolerance: Skip = not hatched, Convex = wrapped like a rubber band, Concave = wrapped closer to the lines.")
+        (setq *AS4OH:FALLBACK* (AS4OH:ask-kw "Fallback" "Skip Convex Concave" *AS4OH:FALLBACK*))
+        (if (= *AS4OH:FALLBACK* "Concave")
+          (progn
+            (princ "\n  0 = as close to the lines as possible ... 1 = like Convex.")
+            (setq v (AS4OH:ask-num "Concavity" *AS4OH:CONC* nil nil))
+            (if (<= v 1.0) (setq *AS4OH:CONC* v) (princ "\n  Must be 0 to 1 - kept.")))))
+      ((= kw "Z")
+        (princ "\n  Height of the hatch (a hatch is always flat): Zero = 0, Mean/Lowest/Highest = height of its outline, Value = a height you enter.")
+        (setq *AS4OH:ZMODE* (AS4OH:ask-kw "Height" "Zero Mean Lowest Highest Value" *AS4OH:ZMODE*))
+        (if (= *AS4OH:ZMODE* "Value")
+          (setq *AS4OH:ZVALUE* (AS4OH:ask-num "Height of the hatch" *AS4OH:ZVALUE* nil T))))
+      ((= kw "Output")
+        (princ "\n  Hatch = the hatch only, Outline = a closed polyline around each area only, Both = hatch and polyline.")
+        (setq *AS4OH:OUTPUT* (AS4OH:ask-kw "Create" "Hatch Outline Both" *AS4OH:OUTPUT*)))
+      ((= kw "Pattern")
+        (princ "\n  Solid = filled area, Lines = parallel lines with an angle and spacing you enter.")
+        (setq *AS4OH:PATTERN* (AS4OH:ask-kw "Hatch pattern" "Solid Lines" *AS4OH:PATTERN*))
+        (if (= *AS4OH:PATTERN* "Lines")
+          (progn
+            (setq *AS4OH:ANGLE* (AS4OH:ask-num "Line angle in degrees" *AS4OH:ANGLE* nil T))
+            (setq v (AS4OH:ask-num "Line spacing" *AS4OH:SPACING* T nil))
+            (if (> v 0.0) (setq *AS4OH:SPACING* v)))))
+      ((= kw "Layer")
+        (princ "\n  Hatchlayer = layer of the lines + _hatch (lines on several layers: asked), Same = layer of the longest line, Current = current layer.")
+        (setq *AS4OH:LAYER* (AS4OH:ask-kw "Layer" "Hatchlayer Same Current" *AS4OH:LAYER*)))
+      ((= kw "Area")
+        (princ "\n  Areas smaller than this are not hatched (removes tiny slivers).")
+        (setq *AS4OH:MINAREA* (AS4OH:ask-num "Minimum area" *AS4OH:MINAREA* nil nil)))
+      ((= kw "Width")
+        (princ "\n  Areas narrower than this are not hatched (removes thin slivers between nearly touching lines).")
+        (setq *AS4OH:MINWIDTH* (AS4OH:ask-num "Minimum width" *AS4OH:MINWIDTH* T nil)))
+      ((= kw "Selfclose")
+        (princ "\n  Yes = a single open line whose two ends are closer than the gap tolerance is closed; No = only ends of different lines are joined.")
+        (setq *AS4OH:SELFCLOSE* (AS4OH:ask-kw "Selfclose" "Yes No" *AS4OH:SELFCLOSE*)))
+    )
+  )
+)
+
+;; ---------------------------------------------------------------------------
+;; small geometry helpers (2D unless noted; points are (x y z))
+;; ---------------------------------------------------------------------------
+(defun AS4OH:p3 (p) (list (car p) (cadr p) (if (caddr p) (caddr p) 0.0)))
+
+(defun AS4OH:d2 (a b / dx dy)
+  (setq dx (- (car b) (car a)) dy (- (cadr b) (cadr a)))
+  (sqrt (+ (* dx dx) (* dy dy)))
+)
+
+(defun AS4OH:cross (o a b)
+  (- (* (- (car a) (car o)) (- (cadr b) (cadr o)))
+     (* (- (cadr a) (cadr o)) (- (car b) (car o))))
+)
+
+(defun AS4OH:xor (a b) (if a (not b) b))
+
+;; nearest point on segment a-b to pt (z interpolated along the segment)
+(defun AS4OH:nearest-on-seg (pt a b / dx dy l2 k)
+  (setq dx (- (car b) (car a)) dy (- (cadr b) (cadr a)) l2 (+ (* dx dx) (* dy dy)))
+  (setq k (if (> l2 0.0) (/ (+ (* (- (car pt) (car a)) dx) (* (- (cadr pt) (cadr a)) dy)) l2) 0.0))
+  (setq k (max 0.0 (min 1.0 k)))
+  (list (+ (car a) (* k dx)) (+ (cadr a) (* k dy)) (+ (caddr a) (* k (- (caddr b) (caddr a)))))
+)
+
+(defun AS4OH:seg-dist (pt a b) (AS4OH:d2 pt (AS4OH:nearest-on-seg pt a b)))
+
+;; true if the segments p1-p2 and q1-q2 cross or touch
+(defun AS4OH:seg-touch-p (p1 p2 q1 q2 / d1 d2 d3 d4)
+  (setq d1 (AS4OH:cross q1 q2 p1) d2 (AS4OH:cross q1 q2 p2)
+        d3 (AS4OH:cross p1 p2 q1) d4 (AS4OH:cross p1 p2 q2))
+  (or (and (AS4OH:xor (> d1 0.0) (> d2 0.0)) (AS4OH:xor (> d3 0.0) (> d4 0.0))
+           (/= d1 0.0) (/= d2 0.0) (/= d3 0.0) (/= d4 0.0))
+      (< (AS4OH:seg-dist p1 q1 q2) *AS4OH:EPS*) (< (AS4OH:seg-dist p2 q1 q2) *AS4OH:EPS*)
+      (< (AS4OH:seg-dist q1 p1 p2) *AS4OH:EPS*) (< (AS4OH:seg-dist q2 p1 p2) *AS4OH:EPS*))
+)
+
+;; signed area of a ring (counter-clockwise positive), relative to its
+;; first point so that large survey coordinates keep their precision
+(defun AS4OH:area (ring / x0 y0 a p q)
+  (setq x0 (car (car ring)) y0 (cadr (car ring)) a 0.0 p (last ring))
+  (foreach q ring
+    (setq a (+ a (- (* (- (car p) x0) (- (cadr q) y0)) (* (- (car q) x0) (- (cadr p) y0)))) p q))
+  (/ a 2.0)
+)
+
+(defun AS4OH:perimeter (ring / s p q)
+  (setq s 0.0 p (last ring))
+  (foreach q ring (setq s (+ s (AS4OH:d2 p q)) p q))
+  s
+)
+
+;; point in ring (ray casting)
+(defun AS4OH:inside-p (pt ring / x y in p q)
+  (setq x (car pt) y (cadr pt) in nil p (last ring))
+  (foreach q ring
+    (if (and (AS4OH:xor (> (cadr p) y) (> (cadr q) y))
+             (< x (+ (car p) (/ (* (- y (cadr p)) (- (car q) (car p))) (- (cadr q) (cadr p))))))
+      (setq in (not in)))
+    (setq p q))
+  in
+)
+
+;; true if every vertex of ring a lies inside ring b
+(defun AS4OH:ring-in-ring (a b / ok p)
+  (setq ok T)
+  (foreach p a (if (and ok (not (AS4OH:inside-p p b))) (setq ok nil)))
+  ok
+)
+
+;; distance from pt to the ring's boundary, or -1 if pt lies outside
+(defun AS4OH:clearance (pt ring / d p q)
+  (if (AS4OH:inside-p pt ring)
+    (progn
+      (setq d nil p (last ring))
+      (foreach q ring
+        (setq d (if d (min d (AS4OH:seg-dist pt p q)) (AS4OH:seg-dist pt p q)) p q))
+      d)
+    -1.0)
+)
+
+;; true if a circle with the diameter MINWIDTH fits into the ring (the
+;; QGIS script shrinks the polygon by half that width). 2 x area / perimeter
+;; decides most shapes; below that, the most inner point is searched on a
+;; grid that is refined around the best point found
+(defun AS4OH:wide-p (ring ar / w per half bb sp x y pt d best bd k)
+  (setq w *AS4OH:MINWIDTH* per (AS4OH:perimeter ring))
+  (cond
+    ((<= w 0.0) T)
+    ((<= per 0.0) nil)
+    ((>= (/ (* 2.0 ar) per) w) T)
+    (T
+      (setq half (/ w 2.0) bb (AS4OH:box ring)
+            sp (max (/ w 4.0) (sqrt (/ (* (- (caddr bb) (car bb)) (- (cadddr bb) (cadr bb))) 900.0)))
+            best nil bd -1.0 x (+ (car bb) (/ sp 2.0)))
+      (while (and (< bd half) (< x (caddr bb)))
+        (setq y (+ (cadr bb) (/ sp 2.0)))
+        (while (and (< bd half) (< y (cadddr bb)))
+          (setq pt (list x y 0.0) d (AS4OH:clearance pt ring))
+          (if (> d bd) (setq bd d best pt))
+          (setq y (+ y sp)))
+        (setq x (+ x sp)))
+      ;; refine around the best point
+      (setq k 0)
+      (while (and best (< bd half) (< k 8))
+        (setq sp (/ sp 2.0) x (- (car best) (* 2.0 sp)))
+        (repeat 5
+          (setq y (- (cadr best) (* 2.0 sp)))
+          (repeat 5
+            (setq pt (list x y 0.0) d (AS4OH:clearance pt ring))
+            (if (> d bd) (setq bd d best pt))
+            (setq y (+ y sp)))
+          (setq x (+ x sp)))
+        (setq k (1+ k)))
+      (>= bd half)))
+)
+
+;; large and wide enough (settings Area and Width)?
+(defun AS4OH:solid-p (ring ar)
+  (and (> ar 0.0) (>= ar *AS4OH:MINAREA*) (AS4OH:wide-p ring ar))
+)
+
+;; ---------------------------------------------------------------------------
+;; reading the selected objects
+;; ---------------------------------------------------------------------------
+
+;; points of an arc from angle a1 over sweep (radians, signed), both ends included
+(defun AS4OH:arc-pts (c r a1 sweep z / n i a out)
+  (setq n (max 2 (fix (+ 0.999999 (/ (abs sweep) (/ pi 18.0))))) i 0 out '())
+  (repeat (1+ n)
+    (setq a (+ a1 (* sweep (/ (float i) n))))
+    (setq out (cons (list (+ (car c) (* r (cos a))) (+ (cadr c) (* r (sin a))) z) out) i (1+ i)))
+  (reverse out)
+)
+
+;; points strictly between p1 and p2 on a polyline arc segment with bulge b
+(defun AS4OH:bulge-pts (p1 p2 b / dx dy c h mx my cx cy r pts)
+  (setq dx (- (car p2) (car p1)) dy (- (cadr p2) (cadr p1)) c (sqrt (+ (* dx dx) (* dy dy))))
+  (if (or (< c 1e-12) (< (abs b) 1e-9))
+    nil
+    (progn
+      (setq h (/ (* c (- 1.0 (* b b))) (* 4.0 b))
+            mx (/ (+ (car p1) (car p2)) 2.0) my (/ (+ (cadr p1) (cadr p2)) 2.0)
+            cx (+ mx (* (/ (- dy) c) h)) cy (+ my (* (/ dx c) h))
+            r (AS4OH:d2 (list cx cy) p1))
+      (setq pts (AS4OH:arc-pts (list cx cy) r (atan (- (cadr p1) cy) (- (car p1) cx))
+                               (* 4.0 (atan b)) (caddr p1)))
+      (reverse (cdr (reverse (cdr pts))))
+    )
+  )
+)
+
+;; expands a list of (point bulge) to points; closed T adds the closing arc
+(defun AS4OH:expand-bulges (vs closed / n i p1 p2 out q)
+  (setq n (length vs) i 0 out '())
+  (while (< i n)
+    (setq p1 (nth i vs) out (cons (car p1) out))
+    (if (or (< (1+ i) n) closed)
+      (progn
+        (setq p2 (nth (if (< (1+ i) n) (1+ i) 0) vs))
+        (foreach q (AS4OH:bulge-pts (car p1) (car p2) (cadr p1)) (setq out (cons q out)))))
+    (setq i (1+ i)))
+  (reverse out)
+)
+
+(defun AS4OH:lw-points (ent d / elev vs g closed)
+  (setq elev (cond ((cdr (assoc 38 d))) (T 0.0)) vs '())
+  (foreach g d
+    (cond
+      ((= (car g) 10) (setq vs (cons (list (list (cadr g) (caddr g) elev) 0.0) vs)))
+      ((and (= (car g) 42) vs) (setq vs (cons (list (car (car vs)) (cdr g)) (cdr vs))))))
+  (setq closed (= 1 (logand 1 (cdr (assoc 70 d)))))
+  (cons (mapcar '(lambda (p) (trans p ent 0)) (AS4OH:expand-bulges (reverse vs) closed)) closed)
+)
+
+;; heavy polyline: 2D (with bulges) or 3D; meshes are not read
+(defun AS4OH:pl-points (ent d / fl is3d elev e vd vs pts)
+  (setq fl (cdr (assoc 70 d)))
+  (if (/= 0 (logand 80 fl))
+    nil
+    (progn
+      (setq is3d (= 8 (logand 8 fl)) elev (caddr (cdr (assoc 10 d))) vs '() e (entnext ent))
+      (if (not elev) (setq elev 0.0))
+      (while (and e (= (cdr (assoc 0 (setq vd (entget e)))) "VERTEX"))
+        (if (= 0 (logand 16 (cond ((cdr (assoc 70 vd))) (T 0))))
+          (setq vs (cons (list (if is3d (AS4OH:p3 (cdr (assoc 10 vd)))
+                                       (list (car (cdr (assoc 10 vd))) (cadr (cdr (assoc 10 vd))) elev))
+                               (if is3d 0.0 (cond ((cdr (assoc 42 vd))) (T 0.0))))
+                         vs)))
+        (setq e (entnext e)))
+      (setq pts (AS4OH:expand-bulges (reverse vs) (= 1 (logand 1 fl))))
+      (cons (if is3d pts (mapcar '(lambda (p) (trans p ent 0)) pts)) (= 1 (logand 1 fl)))
+    )
+  )
+)
+
+(defun AS4OH:arc-points (ent d full / c r a1 sw pts)
+  (setq c (cdr (assoc 10 d)) r (cdr (assoc 40 d)))
+  (if full
+    (setq a1 0.0 sw (* 2.0 pi))
+    (progn
+      (setq a1 (cdr (assoc 50 d)) sw (- (cdr (assoc 51 d)) a1))
+      (if (<= sw 0.0) (setq sw (+ sw (* 2.0 pi))))))
+  (setq pts (AS4OH:arc-pts c r a1 sw (caddr c)))
+  (if full (setq pts (reverse (cdr (reverse pts)))))
+  (cons (mapcar '(lambda (p) (trans p ent 0)) pts) full)
+)
+
+;; feature data of a line from its AS4 Xdata: (ID IDstring code), or nil
+(defun AS4OH:xinfo (ent / kv id)
+  (setq kv (AS4:xdata-get-multi ent (list "ID" "IDstring" "code")))
+  (if (setq id (cdr (assoc "ID" kv)))
+    (list id (cond ((cdr (assoc "IDstring" kv))) (T id)) (cond ((cdr (assoc "code" kv))) (T "")))
+    nil)
+)
+
+
+;; one selected object: (points closed layer length feature-data ename), or nil
+(defun AS4OH:item (ent / d typ res pts out p closed len lay)
+  (setq d (entget ent) typ (cdr (assoc 0 d)) lay (cdr (assoc 8 d)))
+  (setq res (cond
+              ((= typ "LINE") (cons (list (cdr (assoc 10 d)) (cdr (assoc 11 d))) nil))
+              ((= typ "LWPOLYLINE") (AS4OH:lw-points ent d))
+              ((= typ "POLYLINE") (AS4OH:pl-points ent d))
+              ((= typ "ARC") (AS4OH:arc-points ent d nil))
+              ((= typ "CIRCLE") (AS4OH:arc-points ent d T))))
+  (if res
+    (progn
+      ;; 3D points without repeated neighbours; a line ending at its start is closed
+      (setq out '())
+      (foreach p (car res)
+        (setq p (AS4OH:p3 p))
+        (if (or (null out) (> (AS4OH:d2 p (car out)) *AS4OH:EPS*)) (setq out (cons p out))))
+      (setq pts (reverse out) closed (cdr res))
+      (if (and (> (length pts) 3) (< (AS4OH:d2 (car pts) (last pts)) *AS4OH:EPS*))
+        (setq pts (reverse (cdr (reverse pts))) closed T))
+      (if (< (length pts) 3) (setq closed nil))))
+  (if (and pts (>= (length pts) 2))
+    (progn
+      (setq len (AS4OH:perimeter pts))
+      (if (not closed) (setq len (- len (AS4OH:d2 (last pts) (car pts)))))
+      (list pts closed lay len (AS4OH:xinfo ent) ent))
+    nil)
+)
+
+(defun AS4OH:box (pts / x1 y1 x2 y2 p)
+  (setq x1 (car (car pts)) x2 x1 y1 (cadr (car pts)) y2 y1)
+  (foreach p pts
+    (setq x1 (min x1 (car p)) x2 (max x2 (car p)) y1 (min y1 (cadr p)) y2 (max y2 (cadr p))))
+  (list x1 y1 x2 y2)
+)
+
+;; segments of an item: list of (p q)
+(defun AS4OH:item-segs (it / prev p out)
+  (setq out '() prev nil)
+  (foreach p (car it) (if prev (setq out (cons (list prev p) out))) (setq prev p))
+  (if (cadr it) (setq out (cons (list (last (car it)) (car (car it))) out)))
+  out
+)
+
+;; ---------------------------------------------------------------------------
+;; line network
+;; ---------------------------------------------------------------------------
+
+(defun AS4OH:key (p) (strcat (rtos (car p) 2 6) "," (rtos (cadr p) 2 6)))
+
+;; true if pt lies on segment a-b, but not at its ends
+(defun AS4OH:on-seg-inner (pt a b)
+  (and (< (AS4OH:seg-dist pt a b) *AS4OH:EPS*)
+       (> (AS4OH:d2 pt a) *AS4OH:EPS*) (> (AS4OH:d2 pt b) *AS4OH:EPS*))
+)
+
+;; split points between two segments, added to hits as (index point)
+(defun AS4OH:seg-hits (ia sa ib sb hits / eps p1 p2 q1 q2 la lb d1 d2 d3 d4)
+  (setq eps *AS4OH:EPS* p1 (car sa) p2 (cadr sa) q1 (car sb) q2 (cadr sb)
+        la (AS4OH:d2 p1 p2) lb (AS4OH:d2 q1 q2))
+  ;; quick test: both ends of one segment clearly on the same side of the other
+  (setq d1 (AS4OH:cross q1 q2 p1) d2 (AS4OH:cross q1 q2 p2)
+        d3 (AS4OH:cross p1 p2 q1) d4 (AS4OH:cross p1 p2 q2))
+  (if (or (and (> (* d1 d2) 0.0) (> (abs d1) (* eps lb)) (> (abs d2) (* eps lb)))
+          (and (> (* d3 d4) 0.0) (> (abs d3) (* eps la)) (> (abs d4) (* eps la)))
+          ;; neighbours with a common end point that are not in line meet only there
+          (and (or (equal p1 q1) (equal p1 q2) (equal p2 q1) (equal p2 q2))
+               (> (max (abs d1) (abs d2)) (* eps lb)) (> (max (abs d3) (abs d4)) (* eps la))))
+    hits
+    (AS4OH:seg-hits2 ia ib p1 p2 q1 q2 la lb hits))
+)
+
+(defun AS4OH:seg-hits2 (ia ib p1 p2 q1 q2 la lb hits / eps rx ry sx sy den wx wy ta tb pt q p)
+  (setq eps *AS4OH:EPS*)
+  (foreach q (list q1 q2) (if (AS4OH:on-seg-inner q p1 p2) (setq hits (cons (list ia q) hits))))
+  (foreach p (list p1 p2) (if (AS4OH:on-seg-inner p q1 q2) (setq hits (cons (list ib p) hits))))
+  (setq rx (- (car p2) (car p1)) ry (- (cadr p2) (cadr p1))
+        sx (- (car q2) (car q1)) sy (- (cadr q2) (cadr q1))
+        den (- (* rx sy) (* ry sx)))
+  ;; segments with a common end point cannot cross anywhere else (rounding
+  ;; would otherwise invent a crossing right next to that point)
+  (if (and (> (abs den) (* 1e-12 la lb))
+           (> (AS4OH:d2 p1 q1) eps) (> (AS4OH:d2 p1 q2) eps)
+           (> (AS4OH:d2 p2 q1) eps) (> (AS4OH:d2 p2 q2) eps))
+    (progn
+      (setq wx (- (car q1) (car p1)) wy (- (cadr q1) (cadr p1))
+            ta (/ (- (* wx sy) (* wy sx)) den)
+            tb (/ (- (* wx ry) (* wy rx)) den))
+      (if (and (> (* ta la) eps) (> (* (- 1.0 ta) la) eps)
+               (> (* tb lb) eps) (> (* (- 1.0 tb) lb) eps))
+        (progn
+          (setq pt (list (+ (car p1) (* ta rx)) (+ (cadr p1) (* ta ry))
+                         (+ (caddr p1) (* ta (- (caddr p2) (caddr p1))))))
+          (setq hits (cons (list ia pt) (cons (list ib pt) hits)))
+        )
+      )
+    )
+  )
+  hits
+)
+
+;; ---------------------------------------------------------------------------
+;; grid: objects are sorted into square cells, so that only objects in the
+;; same cell are compared. A cell is a number ix x 100000 + iy; entries are
+;; coded as one real (cell x count + index) and sorted natively
+;; ---------------------------------------------------------------------------
+
+;; cell size and origin for boxes (xmin xmax ymin ymax): (x0 y0 size)
+(defun AS4OH:grid-def (boxes minsize / x0 y0 x1 y1 tot b cs)
+  (setq x0 (car (car boxes)) y0 (caddr (car boxes)) x1 x0 y1 y0 tot 0.0)
+  (foreach b boxes
+    (setq x0 (min x0 (car b)) x1 (max x1 (cadr b)) y0 (min y0 (caddr b)) y1 (max y1 (cadddr b))
+          tot (+ tot (- (cadr b) (car b)) (- (cadddr b) (caddr b)))))
+  (setq cs (max minsize (/ (* 2.0 tot) (length boxes)) (/ (max (- x1 x0) (- y1 y0)) 50000.0) 1e-4))
+  (list (- x0 cs) (- y0 cs) cs)
+)
+
+;; cell range (ix1 ix2 iy1 iy2) of a box grown by d
+(defun AS4OH:grid-range (b gd d)
+  (list (fix (/ (- (car b) d (car gd)) (caddr gd))) (fix (/ (+ (cadr b) d (- (car gd))) (caddr gd)))
+        (fix (/ (- (caddr b) d (cadr gd)) (caddr gd))) (fix (/ (+ (cadddr b) d (- (cadr gd))) (caddr gd))))
+)
+
+;; buckets: list of (cell index index ...), for the cell ranges given by index
+(defun AS4OH:grid-buckets (ranges / n i r ix iy lst v cell prev out cur)
+  (setq n (float (max 1 (length ranges))) i 0 lst '())
+  (foreach r ranges
+    (setq ix (car r))
+    (while (<= ix (cadr r))
+      (setq iy (caddr r))
+      (while (<= iy (cadddr r))
+        (setq lst (cons (+ (* (+ (* ix 100000.0) iy) n) i) lst) iy (1+ iy)))
+      (setq ix (1+ ix)))
+    (setq i (1+ i)))
+  (setq out '() prev nil cur nil)
+  (foreach v (vl-sort lst '<)
+    (setq i (fix (+ 0.5 (rem v n))) cell (/ (- v i) n))
+    (if (equal cell prev)
+      (setq cur (cons i cur))
+      (progn
+        (if cur (setq out (cons (cons prev (reverse cur)) out)))
+        (setq prev cell cur (list i)))))
+  (if cur (setq out (cons (cons prev (reverse cur)) out)))
+  out
+)
+
+(defun AS4OH:grid-cell (x y gd)
+  (+ (* (fix (/ (- x (car gd)) (caddr gd))) 100000.0) (fix (/ (- y (cadr gd)) (caddr gd))))
+)
+
+;; split points of all segment pairs (hits: (index point)); pairs of two
+;; segments below nfix are already split against each other
+(defun AS4OH:all-hits (segs boxes nfix / eps gd ranges bk cell ix iy lst a b ia ba ra bb rb hits)
+  (setq eps *AS4OH:EPS* gd (AS4OH:grid-def boxes 0.0)
+        ranges (mapcar '(lambda (b) (AS4OH:grid-range b gd eps)) boxes) hits '())
+  ;; boxes grown by eps, so that touching segments overlap
+  (setq boxes (mapcar '(lambda (b) (list (- (car b) eps) (+ (cadr b) eps) (- (caddr b) eps) (+ (cadddr b) eps))) boxes))
+  (foreach bk (AS4OH:grid-buckets ranges)
+    (setq cell (car bk) iy (fix (+ 0.5 (rem cell 100000.0))) ix (fix (+ 0.5 (/ (- cell iy) 100000.0))))
+    ;; indices in a cell are ascending: a cell without new segments is skipped
+    (setq lst (if (>= (last bk) nfix) (mapcar '(lambda (i) (list i (nth i boxes) (nth i ranges))) (cdr bk))))
+    (while lst
+      (setq a (car lst) lst (cdr lst) ia (car a) ba (cadr a) ra (caddr a))
+      (foreach b lst
+        (setq bb (cadr b))
+        ;; boxes overlap, not both already split, and each pair only in the
+        ;; first cell both share
+        (if (and (or (>= ia nfix) (>= (car b) nfix))
+                 (<= (car bb) (cadr ba)) (<= (car ba) (cadr bb))
+                 (<= (caddr bb) (cadddr ba)) (<= (caddr ba) (cadddr bb))
+                 (progn (setq rb (caddr b))
+                        (and (= ix (max (car ra) (car rb))) (= iy (max (caddr ra) (caddr rb))))))
+          (setq hits (AS4OH:seg-hits ia (nth ia segs) (car b) (nth (car b) segs) hits))))))
+  hits
+)
+
+;; splits segments (p q src) at all intersections; the first nfix segments
+;; are already split against each other. Returns (nodes edges):
+;; nodes = list of points (position = node number), edges = list of
+;; (u v src) with u < v, each node pair once
+(defun AS4OH:node-graph (segs nfix / eps i boxes s p q rest a b hits pts lst dict nodes n
+                         prev k f u edges keys ek)
+  (setq eps *AS4OH:EPS*)
+  (setq boxes (mapcar '(lambda (s / p q) (setq p (car s) q (cadr s))
+                         (list (min (car p) (car q)) (max (car p) (car q))
+                               (min (cadr p) (cadr q)) (max (cadr p) (cadr q)))) segs))
+  (setq hits (AS4OH:all-hits segs boxes nfix))
+  (setq hits (vl-sort hits '(lambda (a b) (< (car a) (car b)))))
+  ;; sub-segments, then node numbers by rounded coordinates
+  (setq i 0 dict '() nodes '() n 0 edges '() keys '())
+  (foreach s segs
+    (setq pts '())
+    (while (and hits (= (car (car hits)) i))
+      (setq pts (cons (cadr (car hits)) pts) hits (cdr hits)))
+    (if pts
+      (progn
+        (setq p (car s) q (cadr s) rest (list (- (car q) (car p)) (- (cadr q) (cadr p))))
+        (setq lst (mapcar '(lambda (pt) (cons (+ (* (- (car pt) (car p)) (car rest))
+                                                 (* (- (cadr pt) (cadr p)) (cadr rest))) pt)) pts))
+        (setq pts (mapcar 'cdr (vl-sort lst '(lambda (a b) (< (car a) (car b))))))))
+    (setq prev nil)
+    (foreach p (cons (car s) (append pts (list (cadr s))))
+      (setq k (AS4OH:key p))
+      (if (setq f (assoc k dict))
+        (setq u (cdr f))
+        (setq dict (cons (cons k n) dict) nodes (cons p nodes) u n n (1+ n)))
+      ;; each node pair once (key = smaller x 1e6 + larger)
+      (if (and prev (/= prev u)
+               (not (member (setq ek (+ (* (min prev u) 1e6) (max prev u))) keys)))
+        (setq keys (cons ek keys)
+              edges (cons (list (min prev u) (max prev u) (caddr s)) edges)))
+      (setq prev u))
+    (setq i (1+ i)))
+  (list (reverse nodes) (reverse edges))
+)
+
+;; neighbour lists per node, sorted counter-clockwise by direction
+(defun AS4OH:adjacency (nodes edges / half i p lst out e v)
+  (setq half '())
+  (foreach e edges
+    (setq half (cons (+ (* (car e) 1e6) (cadr e)) (cons (+ (* (cadr e) 1e6) (car e)) half))))
+  (setq half (vl-sort half '<) out '() i 0)
+  (foreach p nodes
+    (setq lst '())
+    (while (and half (= (fix (+ 0.5 (/ (- (car half) (rem (car half) 1e6)) 1e6))) i))
+      (setq v (fix (+ 0.5 (rem (car half) 1e6))) lst (cons v lst) half (cdr half)))
+    (setq lst (mapcar '(lambda (v / q) (setq q (nth v nodes))
+                         (cons (atan (- (cadr q) (cadr p)) (- (car q) (car p))) v)) lst))
+    (setq out (cons (mapcar 'cdr (vl-sort lst '(lambda (a b) (< (car a) (car b))))) out) i (1+ i)))
+  (reverse out)
+)
+
+(defun AS4OH:ekey (a b) (list (min a b) (max a b)))
+
+;; bridges for the free line ends: (bridge-segments open-end-points)
+(defun AS4OH:bridges (nodes edges adj tol / i nb free emap res open f fp prev cur nxt src own len
+                      ownend allowown bl be e a b q d o dx dy l gd bk k)
+  (setq free '() i 0)
+  (foreach nb adj (if (= (length nb) 1) (setq free (cons i free))) (setq i (1+ i)))
+  (setq emap (mapcar '(lambda (e) (cons (list (car e) (cadr e)) (caddr e))) edges))
+  ;; edges sorted into grid cells (grown by tol): a free end only looks at its cell
+  (if free
+    (progn
+      (setq bk (mapcar '(lambda (e / a b) (setq a (nth (car e) nodes) b (nth (cadr e) nodes))
+                          (list (min (car a) (car b)) (max (car a) (car b))
+                                (min (cadr a) (cadr b)) (max (cadr a) (cadr b)))) edges))
+      (setq gd (AS4OH:grid-def bk (* 2.0 tol))
+            bk (AS4OH:grid-buckets (mapcar '(lambda (b) (AS4OH:grid-range b gd tol)) bk)))))
+  (setq res '() open '())
+  (foreach f free
+    (setq fp (nth f nodes))
+    ;; own piece: from the free end along the same line up to the next
+    ;; junction (or its other end)
+    (setq prev f cur (car (nth f adj))
+          src (cdr (assoc (AS4OH:ekey f cur) emap))
+          own (list (AS4OH:ekey f cur)) len (AS4OH:d2 fp (nth cur nodes)))
+    (while (and (= (length (nth cur adj)) 2)
+                (setq nxt (if (= (car (nth cur adj)) prev) (cadr (nth cur adj)) (car (nth cur adj))))
+                (equal (cdr (assoc (AS4OH:ekey cur nxt) emap)) src))
+      (setq own (cons (AS4OH:ekey cur nxt) own)
+            len (+ len (AS4OH:d2 (nth cur nodes) (nth nxt nodes)))
+            prev cur cur nxt))
+    (setq ownend (if (= (length (nth cur adj)) 1) cur nil)
+          allowown (and ownend (= *AS4OH:SELFCLOSE* "Yes") (> len (* 2.0 tol))))
+    ;; nearest point on another line
+    (setq bl nil)
+    (foreach k (cdr (assoc (AS4OH:grid-cell (car fp) (cadr fp) gd) bk))
+      (setq e (nth k edges) a (nth (car e) nodes) b (nth (cadr e) nodes))
+      (if (and (<= (- (min (car a) (car b)) tol) (car fp) (+ (max (car a) (car b)) tol))
+               (<= (- (min (cadr a) (cadr b)) tol) (cadr fp) (+ (max (cadr a) (cadr b)) tol))
+               (not (member (list (car e) (cadr e)) own)))
+        (progn
+          (setq q (AS4OH:nearest-on-seg fp a b) d (AS4OH:d2 fp q))
+          (if (and (<= d tol) (or (null bl) (< d (car bl)))) (setq bl (list d q))))))
+    ;; nearest other free line end
+    (setq be nil)
+    (foreach o free
+      (if (and (/= o f) (or (null ownend) (/= o ownend) allowown))
+        (progn
+          (setq d (AS4OH:d2 fp (nth o nodes)))
+          (if (and (<= d tol) (or (null be) (< d (car be)))) (setq be (list d o))))))
+    (cond
+      ;; a free end is preferred if it is about as close as the nearest line
+      ((and be (or (null bl) (<= (car be) (+ (* 2.0 (car bl)) 1e-9))))
+        (setq res (cons (list fp (nth (cadr be) nodes) -1) res)))
+      (bl
+        ;; a little beyond the line, so that the bridge is split there
+        (setq q (cadr bl) dx (- (car q) (car fp)) dy (- (cadr q) (cadr fp)) l (sqrt (+ (* dx dx) (* dy dy))))
+        (if (> l 1e-12)
+          (setq res (cons (list fp (list (+ (car q) (* (/ dx l) tol 0.01))
+                                         (+ (cadr q) (* (/ dy l) tol 0.01)) (caddr fp)) -1) res))))
+      (T (setq open (cons fp open)))
+    )
+  )
+  (list res open)
+)
+
+;; connected parts of the network: list of node lists
+(defun AS4OH:components (adj n / seen comps i stack comp c nb)
+  (setq seen '() comps '() i 0)
+  (while (< i n)
+    (if (not (member i seen))
+      (progn
+        (setq stack (list i) comp '() seen (cons i seen))
+        (while stack
+          (setq c (car stack) stack (cdr stack) comp (cons c comp))
+          (foreach nb (nth c adj)
+            (if (not (member nb seen)) (setq seen (cons nb seen) stack (cons nb stack)))))
+        (setq comps (cons comp comps))))
+    (setq i (1+ i)))
+  (reverse comps)
+)
+
+(defun AS4OH:leftmost (comp nodes / best p q i)
+  (setq best (car comp))
+  (foreach i (cdr comp)
+    (setq p (nth i nodes) q (nth best nodes))
+    (if (or (< (car p) (car q)) (and (= (car p) (car q)) (< (cadr p) (cadr q)))) (setq best i)))
+  best
+)
+
+;; walks around the outside of one connected part, starting at its
+;; leftmost node; returns the node sequence, closed (last = first)
+(defun AS4OH:outer-walk (start adj / u0 v0 u v nb pos w seq guard limit)
+  (setq u0 start v0 (last (nth start adj)) u u0 v v0 seq (list u0) guard 0
+        limit (+ 10 (* 2 (apply '+ (mapcar 'length adj)))))
+  (while (progn
+           (setq nb (nth v adj) pos (vl-position u nb)
+                 w (nth (if (= pos 0) (1- (length nb)) (1- pos)) nb)
+                 u v v w guard (1+ guard))
+           (and (not (and (= u u0) (= v v0))) (< guard limit)))
+    (setq seq (cons u seq)))
+  (reverse (cons u0 seq))
+)
+
+;; splits a closed node sequence at repeated nodes into simple loops;
+;; there-and-back pieces (lines that bound no area) drop out
+(defun AS4OH:walk-loops (seq / path loops m k lp n)
+  (setq path '() loops '())
+  (foreach n seq
+    (if (setq m (member n path))
+      (progn
+        (setq k (- (length path) (length m)) lp '())
+        (repeat k (setq lp (cons (car path) lp) path (cdr path)))
+        (if (>= (length lp) 2) (setq loops (cons (cons n lp) loops))))
+      (setq path (cons n path))))
+  loops
+)
+
+;; drops rings lying completely inside a larger one; rings: (area points ...)
+(defun AS4OH:drop-nested (rings / kept r k inside)
+  (setq kept '())
+  (foreach r (vl-sort rings '(lambda (a b) (> (car a) (car b))))
+    (setq inside nil)
+    (foreach k kept (if (and (not inside) (AS4OH:ring-in-ring (cadr r) (cadr k))) (setq inside T)))
+    (if (not inside) (setq kept (cons r kept))))
+  (reverse kept)
+)
+
+;; ---------------------------------------------------------------------------
+;; hulls (fallback)
+;; ---------------------------------------------------------------------------
+(defun AS4OH:convex (pts / s lo up p)
+  (setq s (vl-sort pts '(lambda (a b) (or (< (car a) (car b))
+                                          (and (= (car a) (car b)) (< (cadr a) (cadr b)))))))
+  (setq lo '() up '())
+  (foreach p s
+    (while (and (cdr lo) (<= (AS4OH:cross (cadr lo) (car lo) p) 0.0)) (setq lo (cdr lo)))
+    (setq lo (cons p lo)))
+  (foreach p (reverse s)
+    (while (and (cdr up) (<= (AS4OH:cross (cadr up) (car up) p) 0.0)) (setq up (cdr up)))
+    (setq up (cons p up)))
+  (append (reverse (cdr lo)) (reverse (cdr up)))
+)
+
+(defun AS4OH:insert-after (lst i x / out k)
+  (setq out '() k 0)
+  (foreach e lst
+    (setq out (cons e out))
+    (if (= k i) (setq out (cons x out)))
+    (setq k (1+ k)))
+  (reverse out)
+)
+
+;; true if p lies on the outline of ring
+(defun AS4OH:on-ring-p (p ring / q r hit)
+  (setq q (last ring))
+  (foreach r ring (if (and (not hit) (< (AS4OH:seg-dist p q r) *AS4OH:EPS*)) (setq hit T)) (setq q r))
+  hit
+)
+
+;; may p be dug in between hull points i and i+1? The cut-off triangle
+;; must be empty and the two new edges must not touch the rest of the hull
+(defun AS4OH:dig-ok (p i hull inner / n a b j c d ok q e prv nxt)
+  (setq n (length hull) a (nth i hull) b (nth (rem (1+ i) n) hull) ok T
+        e (* *AS4OH:EPS* *AS4OH:EPS*)
+        prv (rem (+ i n -1) n) nxt (rem (1+ i) n))
+  (foreach q inner
+    (if (and ok (not (equal q p))
+             (>= (AS4OH:cross a b q) (- e)) (>= (AS4OH:cross b p q) (- e)) (>= (AS4OH:cross p a q) (- e)))
+      (setq ok nil)))
+  (setq j 0)
+  (while (and ok (< j n))
+    (setq c (nth j hull) d (nth (rem (1+ j) n) hull))
+    (cond
+      ((= j i))
+      ((or (= j prv) (= j nxt))
+        ;; neighbour edge: shares a or b - no overlap allowed
+        (if (or (and (= j prv) (or (AS4OH:seg-touch-p p b c d)
+                                   (< (AS4OH:seg-dist c a p) *AS4OH:EPS*) (< (AS4OH:seg-dist p c d) *AS4OH:EPS*)))
+                (and (= j nxt) (or (AS4OH:seg-touch-p a p c d)
+                                   (< (AS4OH:seg-dist d p b) *AS4OH:EPS*) (< (AS4OH:seg-dist p c d) *AS4OH:EPS*))))
+          (setq ok nil)))
+      ((or (AS4OH:seg-touch-p a p c d) (AS4OH:seg-touch-p p b c d)) (setq ok nil)))
+    (setq j (1+ j)))
+  ok
+)
+
+;; concave hull by digging: hull edges longer than conc x the longest convex
+;; hull edge (at least the gap tolerance) are bent inwards to the nearest point
+(defun AS4OH:concave (pts conc / hull inner lmax lim changed i n a b best bd p d rest q)
+  (setq hull (AS4OH:convex pts))
+  (if (or (>= conc 1.0) (< (length hull) 3))
+    hull
+    (progn
+      ;; points on the hull's outline stay there: only points inside can be dug to
+      (setq inner '() n (length hull))
+      (foreach p pts
+        (if (and (not (member p inner)) (not (AS4OH:on-ring-p p hull)))
+          (setq inner (cons p inner))))
+      (setq lmax 0.0 i 0)
+      (while (< i n)
+        (setq lmax (max lmax (AS4OH:d2 (nth i hull) (nth (rem (1+ i) n) hull))) i (1+ i)))
+      (setq lim (max (* conc lmax) *AS4OH:TOL* 1e-9) changed T)
+      (while changed
+        (setq changed nil i 0)
+        (while (< i (length hull))
+          (setq n (length hull) a (nth i hull) b (nth (rem (1+ i) n) hull))
+          (if (and inner (> (AS4OH:d2 a b) lim))
+            (progn
+              (setq best nil bd nil)
+              (foreach p inner
+                (setq d (AS4OH:seg-dist p a b))
+                (if (or (null bd) (< d bd)) (setq bd d best p)))
+              (if (and best (AS4OH:dig-ok best i hull inner))
+                (progn
+                  (setq hull (AS4OH:insert-after hull i best) changed T)
+                  ;; points now lying on the new edges belong to the outline
+                  (setq rest '())
+                  (foreach q inner
+                    (if (not (or (equal q best)
+                                 (< (AS4OH:seg-dist q a best) *AS4OH:EPS*)
+                                 (< (AS4OH:seg-dist q best b) *AS4OH:EPS*)))
+                      (setq rest (cons q rest))))
+                  (setq inner (reverse rest))))))
+          (setq i (1+ i))))
+      hull
+    )
+  )
+)
+
+;; fallback ring for one connected part without a closed outline, or nil
+(defun AS4OH:hull (comp nodes adj tol / pts segs tot sp s a b dl n k ring i j)
+  (setq pts (mapcar '(lambda (i) (nth i nodes)) comp))
+  (if (= *AS4OH:FALLBACK* "Concave")
+    (progn
+      ;; points along the lines, so that the hull can follow them
+      (setq segs '() tot 0.0)
+      (foreach i comp
+        (foreach j (nth i adj)
+          (if (< i j) (setq segs (cons (list (nth i nodes) (nth j nodes)) segs)))))
+      (foreach s segs (setq tot (+ tot (AS4OH:d2 (car s) (cadr s)))))
+      (setq sp (max tol (/ tot 400.0) 1e-6))
+      (foreach s segs
+        (setq a (car s) b (cadr s) dl (AS4OH:d2 a b) n (fix (/ dl sp)) k 1)
+        (while (< k n)
+          (setq pts (cons (list (+ (car a) (* (/ (float k) n) (- (car b) (car a))))
+                                (+ (cadr a) (* (/ (float k) n) (- (cadr b) (cadr a))))
+                                (+ (caddr a) (* (/ (float k) n) (- (caddr b) (caddr a))))) pts)
+                k (1+ k))))
+      (setq ring (AS4OH:concave pts *AS4OH:CONC*)))
+    (setq ring (AS4OH:convex pts)))
+  (if (and ring (>= (length ring) 3)) ring nil)
+)
+
+;; ---------------------------------------------------------------------------
+;; one feature
+;; ---------------------------------------------------------------------------
+
+;; result for the selected lines: (rings hulls open-ends unclosed-count)
+;; rings and hulls: lists of (area points)
+(defun AS4OH:feature-rings (items tol / segs it s g nodes edges adj br solid nonsolid comp
+                            lp ring ar has kept hulls nunclosed h in k)
+  ;; 1. all line segments (p q source)
+  (setq segs '())
+  (foreach it items
+    (foreach s (AS4OH:item-segs it) (setq segs (cons (list (car s) (cadr s) (nth 5 it)) segs))))
+  ;; 2. split at every intersection
+  (setq g (AS4OH:node-graph segs 0) nodes (car g) edges (cadr g)
+        adj (AS4OH:adjacency nodes edges))
+  ;; 3. bridge the free line ends
+  (setq br (AS4OH:bridges nodes edges adj tol))
+  ;; 4. network = line pieces + bridges, split again
+  (setq segs (append (mapcar '(lambda (e) (list (nth (car e) nodes) (nth (cadr e) nodes) (caddr e))) edges)
+                     (car br)))
+  (setq g (AS4OH:node-graph segs (length edges)) nodes (car g) edges (cadr g)
+        adj (AS4OH:adjacency nodes edges))
+  ;; 5. the outer outline of every connected part = union of its closed areas
+  (setq solid '() nonsolid '())
+  (foreach comp (AS4OH:components adj (length nodes))
+    (setq has nil)
+    (foreach lp (AS4OH:walk-loops (AS4OH:outer-walk (AS4OH:leftmost comp nodes) adj))
+      (setq ring (mapcar '(lambda (i) (nth i nodes)) lp) ar (abs (AS4OH:area ring)))
+      (if (and (> ar (* *AS4OH:EPS* *AS4OH:EPS*)) (AS4OH:solid-p ring ar))
+        (setq solid (cons (list ar ring) solid) has T)))
+    (if (not has) (setq nonsolid (cons comp nonsolid))))
+  ;; areas inside a larger area of the same feature are part of it
+  (setq kept (AS4OH:drop-nested solid))
+  ;; 6. parts without a closed outline, outside every outline: fallback
+  (setq hulls '() nunclosed 0)
+  (foreach comp nonsolid
+    (setq in nil)
+    (foreach k kept (if (and (not in) (AS4OH:inside-p (nth (car comp) nodes) (cadr k))) (setq in T)))
+    (if (not in)
+      (progn
+        (setq nunclosed (1+ nunclosed))
+        (if (and (/= *AS4OH:FALLBACK* "Skip") (setq h (AS4OH:hull comp nodes adj tol)))
+          (progn
+            (setq ar (abs (AS4OH:area h)))
+            (if (AS4OH:solid-p h ar) (setq hulls (cons (list ar h) hulls))))))))
+  (list kept hulls (cadr br) nunclosed)
+)
+
+;; ---------------------------------------------------------------------------
+;; output
+;; ---------------------------------------------------------------------------
+(defun AS4OH:ensure-layer (name color)
+  (if (not (tblsearch "LAYER" name))
+    (entmake (list '(0 . "LAYER") '(100 . "AcDbSymbolTableRecord") '(100 . "AcDbLayerTableRecord")
+                   (cons 2 name) '(70 . 0) (cons 62 color) '(6 . "Continuous"))))
+  name
+)
+
+
+;; "a, b, c ..." - at most 10 entries
+(defun AS4OH:examples (lst / s i x)
+  (setq s "" i 0)
+  (foreach x lst
+    (if (< i 10) (setq s (strcat s (if (= i 0) "" ", ") x)))
+    (setq i (1+ i)))
+  (if (> i 10) (strcat s " ...") s)
+)
+
+;; features of the selected lines, each once, sorted by number: (ID IDstring)
+(defun AS4OH:infos (items / out it x)
+  (setq out '())
+  (foreach it items
+    (if (and (setq x (nth 4 it)) (not (assoc (car x) out))) (setq out (cons (list (car x) (cadr x)) out))))
+  (vl-sort out '(lambda (a b) (or (< (atoi (car a)) (atoi (car b)))
+                                  (and (= (atoi (car a)) (atoi (car b))) (< (car a) (car b))))))
+)
+
+;; every ID joined by +; a very long name ends with the number of the rest
+(defun AS4OH:join-ids (ids / s n id)
+  (setq s "" n 0)
+  (foreach id ids
+    (if (< (strlen s) 200)
+      (setq s (if (= s "") id (strcat s "+" id)) n (1+ n))))
+  (if (< n (length ids)) (strcat s "+and_" (itoa (- (length ids) n)) "_more") s)
+)
+
+;; layer name after the AS4CAD layer structure (AS4SETTINGS > Layerstructure)
+;; with every feature ID; codes are left out (they would not say which
+;; feature they belong to)
+(defun AS4OH:struct-name (infos / ids idstrs tpl pr sep out p k v)
+  (setq ids (AS4OH:join-ids (mapcar 'car infos))
+        idstrs (AS4OH:join-ids (mapcar 'cadr infos)))
+  (setq tpl (cond
+              ((= *AS4:LAYERFIELD* "ID") "ID")
+              ((= *AS4:LAYERFIELD* "IDstring") "IDstr")
+              ((= *AS4:LAYERFIELD* "ID_code") "IDstr_Code")
+              ((= *AS4:LAYERFIELD* "code_ID") "Code_IDstr")
+              ((= *AS4:LAYERFIELD* "IDnumcode") "ID_Code")
+              ((= *AS4:LAYERFIELD* "codeIDnum") "Code_ID")
+              ((= *AS4:LAYERFIELD* "Template") *AS4:LAYERTPL*)))
+  (if (null tpl)
+    ids
+    (progn
+      (setq pr (AS4:tbl-name-parse tpl) sep (if (car pr) (car pr) "_") out "")
+      (foreach p (cadr pr)
+        (setq k (AS4:tpl-part-kind p)
+              v (cond ((= k "ID") ids) ((= k "IDSTR") idstrs) ((= k "CODE") "") (T (AS4:tpl-text p))))
+        (if (> (strlen v) 0) (setq out (if (= out "") v (strcat out sep v)))))
+      (if (= out "") ids out)))
+)
+
+;; output layer. Hatchlayer: all lines on one layer -> that layer + _hatch;
+;; lines on several layers -> asked, with a suggestion after the layer
+;; structure
+(defun AS4OH:out-layer (items / lays best it lay rec infos sugg name)
+  (setq lays '() best (car items))
+  (foreach it items
+    (if (not (member (nth 2 it) lays)) (setq lays (cons (nth 2 it) lays)))
+    (if (> (nth 3 it) (nth 3 best)) (setq best it)))
+  (setq lay (nth 2 best))
+  (cond
+    ((= *AS4OH:LAYER* "Current") (getvar "CLAYER"))
+    ((= *AS4OH:LAYER* "Same") lay)
+    (T
+      (setq sugg (strcat lay "_hatch") name sugg)
+      (if (cdr lays)
+        (progn
+          (setq infos (AS4OH:infos items))
+          ;; parts like ** of a template become -- as in AS4CAD's layer names
+          (if infos (setq sugg (AS4:tbl-clean-name (strcat (AS4OH:struct-name infos) "_hatch"))))
+          (princ (strcat "\nThe lines lie on " (itoa (length lays)) " layers"
+                         (if infos (strcat " and belong to " (itoa (length infos)) " feature(s): "
+                                           (AS4OH:examples (mapcar 'car infos))) "")
+                         "."))
+          (setq name (AS4:tbl-clean-name (getstring T (strcat "\nHatch layer <" sugg ">: "))))
+          (if (= name "") (setq name sugg))))
+      (setq rec (tblsearch "LAYER" lay))
+      (AS4OH:ensure-layer name (if (and rec (cdr (assoc 62 rec))) (abs (cdr (assoc 62 rec))) 7))))
+)
+
+(defun AS4OH:xdata (ids ar / lst)
+  (regapp "AS4OPTIHATCH")
+  (setq lst (list (cons 1000 (strcat "area=" (AS4OH:fmt ar)))))
+  (if ids (setq lst (cons (cons 1000 (strcat "ID=" (AS4OH:join-ids ids))) lst)))
+  (list (list -3 (cons "AS4OPTIHATCH" lst)))
+)
+
+(defun AS4OH:make-lwpoly (ring lay elev xd)
+  (entmakex (append
+    (list '(0 . "LWPOLYLINE") '(100 . "AcDbEntity") (cons 8 lay) '(100 . "AcDbPolyline")
+          (cons 90 (length ring)) '(70 . 1) (cons 38 elev))
+    (mapcar '(lambda (p) (list 10 (car p) (cadr p))) ring)
+    xd))
+)
+
+;; one hatch made directly (no HATCH command, the same on every platform),
+;; one closed polyline boundary per area, at height elev
+(defun AS4OH:make-hatch (rings lay elev xd / head tail a sp loops ring)
+  (if (= *AS4OH:PATTERN* "Solid")
+    (setq head (list '(2 . "SOLID") '(70 . 1) '(71 . 0))
+          tail (list '(75 . 0) '(76 . 1)))
+    (setq a (* pi (/ *AS4OH:ANGLE* 180.0)) sp *AS4OH:SPACING*
+          head (list '(2 . "_USER") '(70 . 0) '(71 . 0))
+          tail (list '(75 . 0) '(76 . 0) (cons 52 *AS4OH:ANGLE*) (cons 41 sp) '(77 . 0) '(78 . 1)
+                     (cons 53 *AS4OH:ANGLE*) '(43 . 0.0) '(44 . 0.0)
+                     (cons 45 (- (* sp (sin a)))) (cons 46 (* sp (cos a))) '(79 . 0))))
+  (setq loops '())
+  (foreach ring rings
+    (setq loops (append loops
+                        (list '(92 . 7) '(72 . 0) '(73 . 1) (cons 93 (length ring)))
+                        (mapcar '(lambda (p) (list 10 (car p) (cadr p))) ring)
+                        (list '(97 . 0)))))
+  (entmakex (append
+    (list '(0 . "HATCH") '(100 . "AcDbEntity") (cons 8 lay) '(100 . "AcDbHatch")
+          (list 10 0.0 0.0 elev) '(210 0.0 0.0 1.0))
+    head
+    (list (cons 91 (length rings)))
+    loops
+    tail
+    (list '(47 . 1.0) '(98 . 1) (list 10 (car (car (car rings))) (cadr (car (car rings)))))
+    xd))
+)
+
+;; creates the hatch and/or outlines (flat, at the same height): (outlines hatch)
+(defun AS4OH:emit (rings lay ids / zs elev xd pls h ring ar)
+  (setq rings (mapcar '(lambda (r) (if (< (AS4OH:area r) 0.0) (reverse r) r)) rings)
+        zs (apply 'append (mapcar '(lambda (r) (mapcar 'caddr r)) rings))
+        ar 0.0)
+  (foreach ring rings (setq ar (+ ar (AS4OH:area ring))))
+  (setq elev (cond ((= *AS4OH:ZMODE* "Zero") 0.0)
+                   ((= *AS4OH:ZMODE* "Value") *AS4OH:ZVALUE*)
+                   ((= *AS4OH:ZMODE* "Lowest") (apply 'min zs))
+                   ((= *AS4OH:ZMODE* "Highest") (apply 'max zs))
+                   (T (/ (apply '+ zs) (float (length zs))))))
+  (setq xd (AS4OH:xdata ids ar) pls '())
+  (if (member *AS4OH:OUTPUT* '("Outline" "Both"))
+    (foreach ring rings (setq pls (cons (AS4OH:make-lwpoly ring lay elev xd) pls))))
+  (if (member *AS4OH:OUTPUT* '("Hatch" "Both"))
+    (setq h (AS4OH:make-hatch rings lay elev xd)))
+  (list pls h)
+)
+
+;; ---------------------------------------------------------------------------
+;; run
+;; ---------------------------------------------------------------------------
+(defun AS4OH:run (ss / i ent it items nbad r rings ids nhull nopen lay out)
+  (setq items '() nbad 0 i 0)
+  (repeat (sslength ss)
+    (setq ent (ssname ss i) i (1+ i))
+    (if (setq it (AS4OH:item ent)) (setq items (cons it items)) (setq nbad (1+ nbad))))
+  (if (null items)
+    (princ "\nNo usable lines selected.")
+    (progn
+      (setq items (reverse items))
+      (princ (strcat "\n" (itoa (length items)) " line(s) - working ..."))
+      (setq r (AS4OH:feature-rings items *AS4OH:TOL*)
+            rings (mapcar 'cadr (append (car r) (cadr r)))
+            nhull (length (cadr r)) nopen (length (caddr r)) ids (mapcar 'car (AS4OH:infos items)))
+      (if (null rings)
+        (princ (strcat "\nAS4OPTIHATCH: no result - no closed outline within " (AS4OH:fmt *AS4OH:TOL*)
+                       " or smaller than Area/Width (Settings: Tol, Fallback)."))
+        (progn
+          (setq lay (AS4OH:out-layer items) out (AS4OH:emit rings lay ids))
+          ;; the hatch behind the lines
+          (if (cadr out) (command "_.DRAWORDER" (cadr out) "" "_B"))
+          (princ (strcat "\nAS4OPTIHATCH: " (itoa (length items)) " line(s) -> "
+                         (cond ((= *AS4OH:OUTPUT* "Outline") (strcat (itoa (length rings)) " outline(s)"))
+                               (T (strcat "1 hatch with " (itoa (length rings)) " area(s)"
+                                          (if (= *AS4OH:OUTPUT* "Both") " and outline(s)" ""))))
+                         (if (> nhull 0) (strcat ", " (itoa nhull) " by " (strcase *AS4OH:FALLBACK* T) " hull") "")
+                         " on layer " lay "."))
+          (if (and (member *AS4OH:OUTPUT* '("Hatch" "Both")) (null (cadr out)))
+            (princ "\nThe hatch could not be created."))))
+      (if (> nopen 0)
+        (princ (strcat "\n" (itoa nopen) " line end(s) stay open - no other line within " (AS4OH:fmt *AS4OH:TOL*) ".")))
+      (if (> nbad 0) (princ (strcat "\n" (itoa nbad) " object(s) not used (meshes or zero length).")))
+    )
+  )
+)
+
+(defun AS4OH:select ( / flt ss)
+  (setq flt '((0 . "LINE,LWPOLYLINE,POLYLINE,ARC,CIRCLE")))
+  (if (setq ss (ssget "_I" flt))
+    (sssetfirst nil nil)
+    (progn
+      (princ "\nSelect the lines of the feature(s): ")
+      (setq ss (ssget flt))))
+  ss
+)
+
+(defun c:AS4OPTIHATCH ( / *error* cmde ss kw go undo)
+  (defun *error* (msg)
+    (if undo (if command-s (command-s "_.UNDO" "_END") (command "_.UNDO" "_END")))
+    (if cmde (setvar "CMDECHO" cmde))
+    (if (and msg (not (wcmatch (strcase msg) "*CANCEL*,*QUIT*,*EXIT*,*ABBRUCH*,*ABGEBROCHEN*")))
+      (princ (strcat "\nAS4OPTIHATCH: " msg)))
+    (princ))
+  (AS4OH:load-settings)
+  (setq ss (AS4OH:select))
+  (if (null ss)
+    (princ "\nNothing selected.")
+    (progn
+      (setq go nil)
+      (while (not go)
+        (princ (strcat "\n" (itoa (sslength ss)) " object(s). " (AS4OH:settings-text)))
+        (initget "Hatch Settings")
+        (setq kw (getkword "\nCreate the hatch or change the settings [Hatch/Settings] <Hatch>: "))
+        (if (= kw "Settings") (AS4OH:settings-menu) (setq go T)))
+      (AS4OH:save-settings)
+      (setq cmde (getvar "CMDECHO"))
+      (setvar "CMDECHO" 0)
+      (command "_.UNDO" "_BEGIN")
+      (setq undo T)
+      (AS4OH:run ss)
+      (command "_.UNDO" "_END")
+      (setq undo nil)
+      (setvar "CMDECHO" cmde)
+    )
+  )
+  (princ)
+)
+
+;; settings of the last run, so that they are there before the first run
+(AS4OH:load-settings)
+
+;; =========================================================================
 ;; AS4INFO: lists every AS4CAD command with a letter, then prints a short
 ;; description for the letter entered. Uses getstring rather than
 ;; getkword/initget deliberately - AutoCAD has many single-letter command
@@ -5864,19 +7567,22 @@
 ;; =========================================================================
 (defun c:AS4INFO ( / cmds descs choice idx c)
   (setq cmds (list
-    "AS4IMPORT" "AS4NET" "AS4SELECTLAYER" "AS4SELECTXDATA"
+    "AS4IMPORT" "AS4NET" "AS4OPTIHATCH" "AS4REIMPORT" "AS4SELECTLAYER" "AS4SELECTXDATA"
     "AS4SETTINGS" "AS4STATUS" "AS4TABLE" "AS4TAGFROMLAYER"
-    "AS4XPORT" "AS4ZOOM"
+    "AS4XDATA" "AS4XPORT" "AS4ZOOM"
   ))
   (setq descs (list
-    "Reads an ArchSurv delimited text file and builds the classified drawing - point symbols, lines/polygons, posthole circles, all attributed (geom_ID on every line/polygon, maxH/minH per feature). The same point_ID measured again starts a new, separate line, which gets the next free container letter (0001A02 -> 0001B02). Feature numbers may have 4-6 digits, sequence numbers 3-6; unusual ID lengths are reported. Lines listed in a file NAME_void.csv next to the input file NAME.csv are left out. Usage: run it, select the text file, review the command-line summary."
+    "Reads an ArchSurv delimited text file and builds the classified drawing - point symbols, lines/polygons, posthole circles, all attributed (geom_ID on every line/polygon, maxH/minH per feature). The same point_ID measured again starts a new, separate line, which gets the next free container letter (0001A02 -> 0001B02). Feature numbers may have 4-6 digits, sequence numbers 3-6; unusual ID lengths are reported. Lines listed in a file NAME_void.csv next to the input file NAME.csv are left out. One UNDO reverts the whole import, including the layers it created. Usage: run it, select the text file, review the command-line summary."
     "The only entry point for the reference survey grid - a menu with 2 steps: Grid (draws crosses at round coordinates over a picked window) and Label (labels selected points with their X/Y coordinates). Usage: run it, type the first letter of the step you want (G/L), repeat as needed, X to exit."
+    "Creates one hatch for the selected lines of one or several features, also when they are a mix of open and closed lines (HATCH needs closed boundaries). Lines are split at their intersections, free line ends are bridged to the nearest line end or line within the gap tolerance, all closed areas are united; outlines that stay open are skipped or wrapped by a convex/concave hull. The hatch is flat, lies behind the lines and goes to the layer of the lines + _hatch, e.g. 193_hatch (lines on several layers: the name is asked, with a suggestion such as 41+42+43_hatch after the layer structure). Settings (shown in one line, kept in as4cad_settings.dat): Tol, Fallback, Z, Output (hatch/outline/both), Pattern (solid/lines), Layer, Area, Width, Selfclose, Reset. AS4REIMPORT does not delete these hatches. UNDO reverts a run. Usage: select the lines (or select them before, e.g. with AS4SELECTXDATA), Enter = Hatch, or S for the settings."
+    "Imports a corrected text file again. Every object in the drawing whose originfile has the same file name (folder and case ignored) is deleted - lines, polygons, symbols, vertex markers, ID labels - and the file is imported as with AS4IMPORT. Objects from other files stay, also on shared layers; layers left empty are removed. Changes made by hand to the replaced objects are lost. If features of the drawing are missing in the new file, they are listed and you are asked once; otherwise the objects are replaced without asking. UNDO reverts the whole reimport. Survey files converted with AS4RAW: run AS4RAW, Output Reimport. Usage: run it, select the corrected file."
     "Zooms to and selects every object, of any type, on a layer matching a wildcard pattern (* = any characters, ? = one character; comma-separated for several layers). Usage: run it, then click an object (its layer), press Enter (current layer), or type pattern(s) (e.g. *193* or *193*,AS4_*)."
     "Zooms to and selects every object belonging to one or several (comma-separated) feature IDs/codes, across all layers, via block attribute/Xdata - not layer name. Usage: run it, then click an object (its ID, or its code if it has no ID), press Enter (all AS4 objects on the current layer), or type ID(s)/code(s), comma-separated (e.g. 40 or 4,12,VF,FUND)."
-    "The only entry point for configuration - a menu with 6 steps: Layerstructure (incl. a free layer name Template such as *202616*_ID_Code_*RZ*), Vector, Symbol, Text, Export (defaults), Default (factory reset). Usage: run it, type the first letter of the step you want (L/V/S/T/E/D), repeat as needed, X to exit."
+    "The only entry point for configuration - a menu with 6 steps: Layerstructure (incl. a free layer name Template such as *202616*_ID_Code_*RZ*, and per point category the mode T with a template of its own such as ID_Code_PointType), Vector, Symbol, Text, Export (defaults), Default (factory reset). Usage: run it, type the first letter of the step you want (L/V/S/T/E/D), repeat as needed, X to exit."
     "Prints the AS4CAD version and every current setting to the command line. Usage: just run it, no prompts."
     "Links an external table (e.g. a CSV exported from the excavation database; delimiter auto-detected) to the layers via an ID read out of the layer names; the file is re-read on every use, so overwriting it updates everything. A menu with 9 steps: Link (file, key column, layer-name template such as ID_ID_*_*; remembered for next time), Report (matching, optional CSV list), Columns (overview), Filter (several criteria, then Select/Zoom/Isolate = ISOLATEOBJECTS on the matching layers, or Offlayers = all other layers off), RGB-via-column (colors the layers with the color values stored in a table column, empty = white), Name (rename layers from table columns; layers that get the same name are merged; with preview, log and reVert), Info (click an object or type a key: shows the table row and its layers), Back (UNISOLATEOBJECTS, restore visibility and colors), Unlink. Usage: run it, type the first letter of the step (L/R/C/F/G/N/I/B/U), X to exit."
     "Bulk-scans lines/polygons with no AS4CAD attributes and derives ID/code from their layer name (e.g. lines traced over a photogrammetry mesh; also layer names made with a layer name template). Afterwards it makes every geom_ID in the drawing unique (copied lines, merged drawings, pre-1.3.8 names); this also runs before every GeoJson export. Usage: run it, select objects or Enter for the whole drawing, review the summary, confirm."
+    "Lists the AS4 data of clicked objects on the command line: kind (vertices, closed/open; for symbols the position), layer, and every value AS4CAD stored on it - ID, IDstring, code, shptype, geom_ID, maxH/minH, originfile and so on. Lines and polygons keep these values only as Xdata, which the Properties palette does not show; Xdata of other applications is listed too, under their name. Changes nothing. Objects selected before the command are listed first (up to 5). Usage: run it, click objects one after another, Enter to finish."
     "The only entry point for exporting - a menu with 2 steps: Csv (point symbols, Raw or full Schema) and GeoJson (points and lines/polygons together, geometry and attributes in one; optionally mirrors polygons as an additional polyline feature, like AS4QGIS's own mirror option). Usage: run it, type the first letter of the step you want (C/G), repeat as needed, X to exit."
     "Zooms to every object matching a search term, without selecting them - a term containing * or ? is matched as a layer name pattern (any entity type); anything else as a feature ID or code (block attribute/Xdata). Usage: run it, then click an object (its ID/code, or its layer if it has none), press Enter (current layer), or type ID(s)/code(s) (e.g. 40, VF) or layer pattern(s) with * or ? (e.g. *193*)."
   ))
@@ -5900,5 +7606,5 @@
   (princ)
 )
 
-(princ (strcat "\nAS4CAD v" *AS4:VERSION* " loaded. Commands: AS4IMPORT, AS4NET, AS4SELECTLAYER, AS4SELECTXDATA, AS4SETTINGS, AS4STATUS, AS4TABLE, AS4TAGFROMLAYER, AS4XPORT, AS4ZOOM, AS4INFO. Type AS4INFO for a full command list with descriptions."))
+(princ (strcat "\nAS4CAD v" *AS4:VERSION* " loaded. Commands: AS4IMPORT, AS4NET, AS4OPTIHATCH, AS4REIMPORT, AS4SELECTLAYER, AS4SELECTXDATA, AS4SETTINGS, AS4STATUS, AS4TABLE, AS4TAGFROMLAYER, AS4XDATA, AS4XPORT, AS4ZOOM, AS4INFO. Type AS4INFO for a full command list with descriptions."))
 (princ)

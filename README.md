@@ -162,7 +162,7 @@ Many instruments cannot export a plain `point_ID,x,y,z,code` table: they write L
 
 In CAD, load `AS4RAW.lsp` next to `AS4CAD.lsp` and type `AS4RAW`: pick the raw file, and AS4RAW imports the points straight through AS4IMPORT – or saves the CSV wherever you choose, or both. The AS4RAW desktop program and QGIS tool write the same CSV, also for several files at once.
 
-For long IDs (see above) use **AS4RAW 1.1.0 or later** – older versions only recognise 10-character IDs. Together with AS4CAD 1.3.8, AS4RAW's import names the raw file as `originfile`, and a `_void.csv` next to the raw file is applied.
+For long IDs (see above) use **AS4RAW 1.1.0 or later** – older versions only recognise 10-character IDs. Together with AS4CAD 1.3.8, AS4RAW's import names the raw file as `originfile`, and a `_void.csv` next to the raw file is applied. With AS4CAD 1.3.9 and AS4RAW 1.1.1, the output `Reimport` replaces what an earlier import of the same raw file drew (see [`AS4REIMPORT`](#as4reimport)), and one UNDO reverts an import from AS4RAW.
 
 ## Installation
 
@@ -198,7 +198,7 @@ Alternatively, place `(load "path/to/AS4CAD.lsp")` in an `on_start.lsp` (once pe
 
 ### Compatibility
 
-AS4CAD uses only standard AutoLISP and core Visual LISP functions - no ActiveX/COM (`vlax-`/`vla-`), no Express Tools, no DCL dialogs - and creates geometry through plain DXF group codes only. It should run on AutoCAD 2004 and newer (true color and lineweight support), and on any reasonably current BricsCAD version, on Windows and macOS alike. It has not been tested across the full version range; if you rely on a specific older version, verify there first.
+AS4CAD uses only standard AutoLISP and core Visual LISP functions - no ActiveX/COM (`vlax-`/`vla-`), no Express Tools, no DCL dialogs - and creates geometry through plain DXF group codes only. It should run on AutoCAD 2004 and newer (true color and lineweight support), and on any reasonably current BricsCAD version, on Windows and macOS alike. It has not been tested across the full version range; if you rely on a specific older version, verify there first. Version 1.3.9 was tested with AutoCAD 2027 on Windows and on Mac; in BricsCAD, the new commands of 1.3.9 have not been tested yet.
 
 `AS4TABLE`'s Isolate step uses the built-in `ISOLATEOBJECTS` / `UNISOLATEOBJECTS` commands; where they do not exist it switches the other layers off instead.
 
@@ -234,11 +234,14 @@ Run `AS4INFO` at any time for a command-line reference of every command below: i
 | Command | What it does |
 |---|---|
 | [`AS4IMPORT`](#as4import) | reads an ArchSurv text file and builds the classified drawing |
+| [`AS4REIMPORT`](#as4reimport) | imports a corrected text file again and replaces what that file drew before |
 | [`AS4SETTINGS`](#as4settings) | layer structure, symbols, text, vector styles, export defaults |
 | [`AS4STATUS`](#as4status) | prints the version and all current settings |
 | [`AS4XPORT`](#as4xport) | exports point symbols (CSV) or points and lines/polygons (GeoJSON) |
 | [`AS4TAGFROMLAYER`](#as4tagfromlayer) | tags lines drawn by hand with AS4QGIS attributes, read from the layer name |
 | [`AS4ZOOM` / `AS4SELECTXDATA` / `AS4SELECTLAYER`](#as4zoom--as4selectxdata--as4selectlayer) | find objects by ID, code or layer name; type, click or press Enter |
+| [`AS4XDATA`](#as4xdata) | click an object to see its AS4 data (ID, code, geom_ID, maxH/minH, originfile …) |
+| [`AS4OPTIHATCH`](#as4optihatch) | one hatch for the lines of a feature, also when they are a mix of open and closed lines |
 | [`AS4TABLE`](#as4table) | links a table (CSV) to the layers: filter, color, rename, look up |
 | [`AS4NET`](#as4net) | reference survey grid and coordinate labels |
 | `AS4INFO` | lists all commands with a short description |
@@ -261,9 +264,24 @@ Reads an ArchSurv delimited text file and builds the classified drawing.
 - **Discarded measurements:** lines listed in `NAME_void.csv` next to the input file are left out (see [Input file format](#input-file-format)).
 - **Length check:** IDs whose length differs from the file's usual one are reported (see [Longer IDs](#longer-ids-more-features-more-points-more-finds-new-in-138)).
 - Ends with `ZOOM Extents` and a full command-line summary.
+- **One UNDO** reverts the whole import, including the layers it created.
 
 ![AS4IMPORT summary on the command line, and feature layers named with a layer name template](media/import_summary.png)
 *The summary after an import: void file applied, skipped IDs on one line, unusual ID lengths, renamed lines. On the right, feature layers named with a [layer name template](#layerstructure).*
+
+### `AS4REIMPORT`
+
+A file turned out to contain a mistake after the import (wrong code, wrong point number, a point to remove)? Correct it, run `AS4REIMPORT`, select it.
+
+- **Replaced:** every object from a file with the **same name** – lines, polygons, postholes, symbols, vertex markers, ID labels. The folder doesn't matter.
+- **Kept:** objects from other files, also on shared layers. Layers left empty are removed, so a corrected code leaves no empty layer behind.
+- **Check:** if the drawing and the file have the same features, the objects are replaced without a question. Features missing from the file are listed (up to 10), and you are asked once (default `No`).
+- Changes made by hand to the replaced objects are lost. **One UNDO** reverts the whole reimport.
+- **Raw survey files:** run [AS4RAW](#converting-raw-total-station-data-as4raw) with the corrected file, output `Reimport`.
+
+Unlike UNDO, `AS4REIMPORT` still works days later, after other imports and edits, and it replaces exactly one file.
+
+Drawings imported with 1.3.8 or older: vertex markers are found by position, ID labels by feature number. Where another file uses the same spot or number, they are left in place.
 
 ### `AS4SETTINGS`
 
@@ -283,6 +301,7 @@ Controls where geometry ends up, layer-wise. Asks:
    - The template is a list of parts joined by a separator (`_`, `-`, `.`, space …): `ID` = feature number (`193`), `IDstr` = feature number with 4 digits (`0193`), `Code` = the code, `*text*` = fixed text.
    - Example: `*202616*_ID_Code_*RZ*` gives layers like `202616_193_VF_RZ` – the same naming the excavation database or AS4TABLE uses.
    - The template is saved with the other settings. `AS4TAGFROMLAYER` reads such layer names back.
+   - Enter keeps the current choice; if that is `Template`, the template is asked anyway (Enter keeps it, too).
 2. For each of six point categories (heights, samples, finds, 3D markers, section nails, fixed points), one of a set of placement modes:
 
 | Mode | Effect | Example (heights, feature `193`, `IDnum` selected) |
@@ -292,8 +311,17 @@ Controls where geometry ends up, layer-wise. Asks:
 | C | shares the feature's own layer | `193` (or whatever field #1 produced) |
 | D | one collective layer for the whole category | `as4_heights` |
 | E *(samples/finds only)* | one layer per individual measurement | `as4_find-37_193` (running number `37`) |
+| T | a layer name template of its own for this category (new in 1.3.9) | `193_heights` with the template `ID_PointType` |
 
 Defaults: heights = C, samples/finds/3D-markers/section-nails = B, fixed points = D.
+
+**Mode T** asks for a template, with the same syntax as the feature layer template above and two more parts:
+
+- `PointType` = the category word, the same as in mode B: `heights`, `sample`, `find`, `3D-marker`, `section`, `fixed`
+- `Nr` = the running number of the measurement (one layer per measurement, like mode E)
+- `Code` = the code of the point's own measurement; an empty code is `---`
+
+Examples for a find of feature `193`, code `FU`, running number `5`: `ID_PointType` → `193_find` (the same as mode B), `ID_Code_PointType` → `193_FU_find`, `*S*_IDstr_Nr` → `S_0193_5`. Every category has its own template; a template without `ID` or `IDstr` is refused. Enter at the mode question keeps the current mode; if it is `T`, the template is asked anyway. `AS4STATUS` shows the templates in use.
 
 Trench boundaries (`92`/`93`) always go to a fixed `as4_trench_<code>` layer regardless of this setting, since they are excavation-wide rather than per-feature.
 
@@ -421,6 +449,65 @@ Locate objects two different ways: by feature ID/code, or by layer name.
 
 A space ends typed input at this prompt, so use `?` instead of a space in a layer name (e.g. `Layer?1`). `AS4ZOOM` and the typed input are otherwise unchanged: a term containing `*` or `?` is matched as a layer pattern, anything else as ID/code criteria. `AS4ZOOM` only zooms; `AS4SELECTXDATA`/`AS4SELECTLAYER` also select what they find.
 
+### `AS4XDATA`
+
+Lines and polygons keep their data only as Xdata, which the Properties palette doesn't show. `AS4XDATA` does: click objects one after another, Enter finishes.
+
+```
+3D polyline, closed, 12 vertices, layer 41
+  ID: 41
+  IDstring: 0041
+  shptype: 03
+  code: ---
+  geom_ID: 0041A03
+  ...
+```
+
+- Every value AS4CAD stored, with the same names as in the GeoJSON export and AS4QGIS. Symbols also show their position.
+- Xdata of other applications appears under their name, e.g. `[AS4OPTIHATCH]`.
+- `No AS4 data.` for objects drawn by hand.
+- Objects selected beforehand are listed first (up to 5). Nothing in the drawing changes.
+
+### `AS4OPTIHATCH`
+
+One hatch for the selected lines of one or more features, even when they are a mix of open and closed lines that overlap and cross, where `HATCH` finds no boundary.
+
+![AS4OPTIHATCH on a stone wall drawn as overlapping open and closed lines](media/as4optihatch_wall.png)
+
+1. Select the lines (lines, polylines, 3D polylines, arcs, circles) by clicking, or with `AS4SELECTXDATA`/`AS4SELECTLAYER` first.
+2. The current settings are shown in one line. Enter creates the hatch, `S` opens the settings.
+
+How the outline is found:
+
+- Lines are split at every intersection.
+- Free line ends are bridged to the nearest line end or line within `Tol`. Only ends are bridged, never parallel lines, so a narrow opening stays open.
+- All closed areas are united: the hatch follows the outer outline.
+- Lines without a closed outline are skipped, or wrapped by a hull (`Fallback`). Open ends that remain are counted.
+- Slivers are dropped (`Area`, `Width`).
+
+The hatch is flat and lies behind the lines. One UNDO reverts a run.
+
+**Layer:** lines on one layer → that layer + `_hatch` (`193_hatch`), in its color. Lines on several layers → the name is asked. The suggestion follows the [layer structure](#as4settings) and joins the IDs with `+`, without codes: `41+42+43_hatch`, `202616_41+42+43_hatch`. Characters not allowed in layer names become `-`.
+
+**Settings** are stored in `as4cad_settings.dat` as lines starting with `OH-`, not in `AS4SETTINGS`. In the menu, each setting explains itself in one line.
+
+| Setting | Default | |
+|---|---|---|
+| `Tol` | 0.05 | gap tolerance for bridging line ends |
+| `Fallback` | Skip | open outlines: Skip, Convex or Concave hull (concavity 0–1, default 0.3) |
+| `Z` | Zero | hatch height: Zero, Mean/Lowest/Highest of the outline, or a Value |
+| `Output` | Hatch | Hatch, Outline (closed polylines) or Both |
+| `Pattern` | Solid | Solid, or Lines (angle 45°, spacing 0.05) |
+| `Layer` | Hatchlayer | Hatchlayer (see above), Same (layer of the longest line), Current |
+| `Area` | 0.0001 | smaller areas are dropped |
+| `Width` | 0.01 | narrower areas are dropped |
+| `Selfclose` | Yes | a line whose ends are closer than `Tol` closes itself |
+| `Reset` | | back to these defaults |
+
+The hatch carries the feature IDs and its area as Xdata (APPID `AS4OPTIHATCH`). `AS4REIMPORT` doesn't delete it, `AS4SELECTXDATA` doesn't find it.
+
+Method: the QGIS script [Feature Outlines from Lines](https://github.com/l453rp0mm35/Feature-Outlines-from-Lines.py) 1.1.0.
+
 ### `AS4TABLE`
 
 Links an external table - typically a CSV exported from the excavation database - to the layers of the drawing, and lets you work with both together: filter the layers by any column, color them from a color column, rename them from the table, or look up the table row of any object.
@@ -496,11 +583,20 @@ After each criterion the list of criteria so far and the number of matching rows
 
 #### Files next to the drawing
 
+`AS4TABLE` keeps what it has to remember in the settings file next to the drawing, `as4cad_settings.dat` (see [Settings & persistence](#settings--persistence)), as lines starting with `TABLE-`:
+
+| Lines | Content |
+|---|---|
+| `TABLE-LINK` | the links (table path - relative to the drawing if possible -, key column, templates) |
+| `TABLE-DEFAULT` | the last key column and templates (also in `~/.as4cad_settings.dat` in your home directory) |
+| `TABLE-STATE-…` | the original layer colors, visibility and current layer while a step has changed them; removed by Back |
+
+Up to 1.3.8 these were separate files (`as4cad_tables.dat`, `as4cad_tabledefaults.dat`, `as4cad_tablestate.dat`). They are still read and are removed as soon as `AS4TABLE` writes the same records into the settings file.
+
+Only on request, `AS4TABLE` writes two more files next to the drawing:
+
 | File | Content |
 |---|---|
-| `as4cad_tables.dat` | the links (table path - relative to the drawing if possible -, key column, templates) |
-| `as4cad_tabledefaults.dat` | the last key column and templates (also once in your home directory as `.as4cad_tabledefaults.dat`) |
-| `as4cad_tablestate.dat` | the original layer colors and visibility while a step has changed them; removed by Back |
 | `as4cad_tablereport.csv` | the Report export |
 | `as4cad_layerrename_<timestamp>.csv` | the log of a rename, read by reVert |
 
@@ -530,6 +626,8 @@ AS4CAD survey grid [Grid/Label/eXit] <eXit>:
 
 Every step of `AS4SETTINGS` writes its choices to a small settings file next to the current drawing (`as4cad_settings.dat`), loaded automatically the next time AS4CAD runs on a drawing from that same folder - so you only configure a project once, not once per session. Each step also offers to save the same choices as a **global default** (`~/.as4cad_settings.dat` in your home directory), used as the starting point for any project that doesn't have settings of its own yet.
 
+The same file also holds what `AS4TABLE` remembers (lines starting with `TABLE-`, see [Files next to the drawing](#files-next-to-the-drawing)) and the settings of `AS4OPTIHATCH` (lines starting with `OH-`). AS4CAD rewrites only its own lines and keeps every other line, so other tools can store their settings in it as well - one settings file per folder instead of several.
+
 If the drawing has never been saved, or the home directory can't be determined, saving at that level is silently skipped - the rest of the command still runs normally.
 
 ---
@@ -538,11 +636,11 @@ If the drawing has never been saved, or the home directory can't be determined, 
 
 Every AS4CAD-managed layer starts with the prefix `as4_`, so they sort together and stay clearly separate from your own project layers:
 
-- **`as4_vertices`** - a small marker (block reference) at every measured point that forms part of a line or polygon
+- **`as4_vertices`** - a small marker (block reference) at every measured point that forms part of a line or polygon; it carries the point ID and the file name (`originfile`) as Xdata
 - **`as4_station`**, **`as4_section-nails`**, **`as4_fixed-points`** - fixed layers for those symbol types (unless reassigned via `AS4SETTINGS`' Layerstructure step)
 - **`as4_trench_<code>`** - trench boundary lines/polygons, grouped by the code field
 - **`as4_survey-grid`** / **`as4_txt_survey-grid`** - reference grid crosses (`AS4NET`'s Grid step) and their coordinate labels (its Label step)
-- **`as4_txt_*`** - one label layer per symbol type (`as4_txt_heights`, `as4_txt_samples`, `as4_txt_finds`, `as4_txt_3d-markers`, `as4_txt_section-nails`, `as4_txt_fixed-points`, `as4_txt_station`) plus `as4_txt_ID`, a single "ID" label placed once per feature layer
+- **`as4_txt_*`** - one label layer per symbol type (`as4_txt_heights`, `as4_txt_samples`, `as4_txt_finds`, `as4_txt_3d-markers`, `as4_txt_section-nails`, `as4_txt_fixed-points`, `as4_txt_station`) plus `as4_txt_ID`, a single "ID" label placed once per feature layer (with the feature ID and the file name as Xdata, so that `AS4REIMPORT` can replace it)
 
 The point symbols, as AS4IMPORT draws them (colors and sizes can be changed in `AS4SETTINGS`):
 
@@ -554,7 +652,7 @@ The point symbols, as AS4IMPORT draws them (colors and sizes can be changed in `
 
 Point symbols carry a visible **`LABEL`** attribute (running number, or a short prefixed label for fixed/sample/find/3D-marker/section-nail points) plus a set of invisible attributes (`ID`, `IDSTRING`, `CODE`, `SHPTYPE`, `SHPTYPE_N`, `POINT_PROP`, `CONTIN_NR`, `ID_CODE`, `CODE_ID`, `ORIGINFILE`, and `F_MA_S_ME` for samples/finds) - all visible and editable in the standard Properties palette under **Attributes**.
 
-Lines and polygons use true 3D `POLYLINE` entities and carry the same attribute set as Xdata under the APPID `AS4QGIS` (`ID`, `IDstring`, `code`, `shptype`, `shptype_n`, `geom_ID`, `ID_code`, `code_ID`, `maxH`, `minH`, `originfile`) - block attributes only exist on block references, so this is Xdata-only for line/polygon geometry.
+Lines and polygons use true 3D `POLYLINE` entities and carry the same attribute set as Xdata under the APPID `AS4QGIS` (`ID`, `IDstring`, `code`, `shptype`, `shptype_n`, `geom_ID`, `ID_code`, `code_ID`, `maxH`, `minH`, `originfile`) - block attributes only exist on block references, so this is Xdata-only for line/polygon geometry. [`AS4XDATA`](#as4xdata) shows it.
 
 ---
 
